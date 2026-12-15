@@ -158,6 +158,12 @@ In other words: the agent treats the running application as an explorable system
 - Record field offsets are computed from member type sizes with natural alignment; packed records with unusual layouts may be misread.
 - Windows only.
 
+## Roadmap
+
+- **Runtime invocation (in progress)** — `debug_call` already invokes functions inside the stopped process. Next: richer argument/return marshalling (records and classes passed by value/reference, string and array parameters), calls on background threads, and safer argument lifetimes.
+- **Automatic test generation** — the agent builds verification scenarios from the code and observed runtime behavior: find entry points, call them with generated inputs, assert on return values and side effects, and turn successful probes into repeatable tests.
+- **Runtime feedback loop** — execution results (stop reasons, variable values, exceptions, call outcomes) flow back to the agent in structured form so it can plan the next step without human mediation, including event-stream notifications for breakpoint hits and exceptions.
+
 ## Development
 
 ```bash
