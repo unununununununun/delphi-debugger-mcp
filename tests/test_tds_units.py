@@ -70,6 +70,12 @@ begin
     ZZGlobalInt := -1;
 end;
 
+{$O-}
+function Sum3(A, B, C, D, E: Integer): Integer;
+begin
+  Result := A + B + C + D + E;
+end;
+
 begin
   ZZGlobalInt := 42;
   ZZGlobalStr := 'probe';
@@ -78,6 +84,7 @@ begin
   ZZGlobalObj.ZZMethod(ZZGlobalInt, ZZGlobalStr);
   ZZGlobalRec.ZZRecInt := 7;
   QQProc5(1, 2, 3, 4, 5);
+  ZZGlobalInt := Sum3(1, 2, 3, 4, 5);
 end.
 """
 
@@ -269,6 +276,129 @@ def test_tds_variables_e2e(tmp_path):
         assert fmap["ZZFieldStr"]["value"] == ""
         # Record global: fields addressed directly (no VMT slot).
         assert eng._evaluate("ZZGlobalRec.ZZRecInt", tid) == 7
+
+        # Function search + call without UI input: Sum3 with three
+        # register args (EAX/EDX/ECX) and two stack args.
+        found = eng.find_procs("Sum3")
+        assert found and found[0]["address"], found
+        called = eng.call_function(
+            symbol="Sum3", args=[10, 20, 12, 100, 1000]
+        )
+        assert called["outcome"] == "returned", called
+        assert int(called["result"], 16) == 1142
+        # Context restored: still stopped in QQProc5, QL1 intact.
+        assert eng.current_tid == tid
+        assert eng._evaluate("QL1", tid) == 10
+    finally:
+        try:
+            eng.detach()
+        except Exception:
+            pass
+
+
+PROBE_X64_SRC = r"""
+program ProbeX64;
+
+{$APPTYPE CONSOLE}
+
+type
+  TX64Rec = record
+    RX64Int: Integer;
+    RX64Ptr: Pointer;
+    RX64Str: string;
+    RX64I64: Int64;
+  end;
+
+  TX64Class = class
+    FX64Int: Integer;
+    FX64Str: string;
+    procedure MX64Method(PA: Integer; PB: string);
+  end;
+
+var
+  XX64GlobalInt: Integer;
+  XX64GlobalStr: string;
+  XX64GlobalObj: TX64Class;
+  XX64GlobalRec: TX64Rec;
+
+procedure TX64Class.MX64Method(PA: Integer; PB: string);
+var
+  LX64Local: Integer;
+begin
+  LX64Local := PA + FX64Int + Length(PB);
+  XX64GlobalInt := LX64Local;
+end;
+
+procedure PX64Proc(P1, P2, P3, P4, P5, P6: Integer);
+var
+  L1: Integer;
+begin
+  L1 := P1 + P2 + P3 + P4 + P5 + P6;
+  XX64GlobalInt := L1;
+end;
+
+begin
+  XX64GlobalInt := 42;
+  XX64GlobalStr := 'x64probe';
+  XX64GlobalObj := TX64Class.Create;
+  XX64GlobalObj.FX64Int := 5;
+  XX64GlobalObj.MX64Method(XX64GlobalInt, XX64GlobalStr);
+  XX64GlobalRec.RX64Int := 7;
+  XX64GlobalRec.RX64I64 := 9;
+  PX64Proc(1, 2, 3, 4, 5, 6);
+end.
+"""
+
+
+def test_x64_symbols_and_call(tmp_path):
+    """Win64: TDS globals/records resolve; debug_call with register
+    and stack arguments (P5/P6) works."""
+    dcc64 = DCC32.with_name("dcc64.exe")
+    if not dcc64.exists():
+        pytest.skip("dcc64 not found")
+    from delphi_mcp_server.debugger import Win32Debugger
+
+    src = tmp_path / "ProbeX64.dpr"
+    src.write_text(PROBE_X64_SRC, encoding="utf-8")
+    proc = subprocess.run(
+        [str(dcc64), "-$D+", "-GD", "-M", "-VT", str(src)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    exe = tmp_path / "ProbeX64.exe"
+    assert exe.exists()
+
+    eng = Win32Debugger()
+    try:
+        launched = eng.launch(str(exe))
+        assert launched["state"] == "stopped"
+        assert eng.tds is not None
+        assert not eng.target32
+
+        # Global names carry a decimal length prefix on Win64 TDS;
+        # the parser strips it.
+        globs = {g["name"]: g for g in eng.globals_list("XX64Global")}
+        assert "_XX64GlobalInt" in globs or "XX64GlobalInt" in globs
+
+        found = eng.find_procs("PX64Proc")
+        assert found and found[0]["address"], found
+
+        bp = eng.set_breakpoint(symbol="ProbeX64.PX64Proc")
+        assert "error" not in bp and bp["enabled"]
+        stop = eng.continue_run("continue", 30.0)
+        assert stop["reason"] == "breakpoint", stop
+        tid = eng.current_tid
+
+        # Record fields at x64 offsets (Int@0, Ptr@8, Str@16, I64@24).
+        assert eng._evaluate("XX64GlobalRec.RX64Int", tid) == 7
+        assert eng._evaluate("XX64GlobalRec.RX64I64", tid) == 9
+
+        # Call with 4 register args + 2 stack args: 10+20+...+60 = 210.
+        called = eng.call_function(
+            symbol="ProbeX64.PX64Proc", args=[10, 20, 30, 40, 50, 60]
+        )
+        assert called["outcome"] == "returned", called
+        assert eng._evaluate("XX64GlobalInt", tid) == 210
     finally:
         try:
             eng.detach()

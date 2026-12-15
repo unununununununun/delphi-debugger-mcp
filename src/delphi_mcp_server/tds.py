@@ -34,8 +34,47 @@ Layout (reverse-engineered against dcc32 10.4, signature "FB09";
 
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass, field
+
+
+def _clean_global_name(name: str) -> str:
+    """Win64 TDS stores global names with a decimal length prefix
+    as text (e.g. '13XX64GlobalInt' for a 13-char name)."""
+    m = re.match(r"^(\d+)(.+)$", name, re.DOTALL)
+    if m and int(m.group(1)) == len(m.group(2)):
+        return m.group(2)
+    return name
+
+
+def _demangle(name: str) -> str:
+    """Minimal Itanium demangling for Borland x64 symbol names:
+    _ZN<len><seg><len><seg>...E -> seg.seg..., _ZTRN... strips the
+    type-record prefix. Returns the input unchanged when the name
+    does not match the pattern."""
+    s = name
+    for prefix in ("_ZTRN", "_ZN", "_Z"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    else:
+        return name
+    parts: list[str] = []
+    i = 0
+    while i < len(s) and s[i].isdigit():
+        j = i
+        while j < len(s) and s[j].isdigit():
+            j += 1
+        ln = int(s[i:j])
+        seg = s[j:j + ln]
+        if len(seg) != ln:
+            return name
+        parts.append(seg)
+        i = j + ln
+    if not parts:
+        return name
+    return ".".join(parts)
 
 
 @dataclass
@@ -82,11 +121,14 @@ class TdsFile:
     # 'unicode' | 'ansi' | 'wide' | 'short'
     string_types: dict[int, str] = field(default_factory=dict)
 
+    ptr_size: int = 4
+
     @classmethod
-    def parse(cls, data: bytes) -> "TdsFile":
+    def parse(cls, data: bytes, ptr_size: int = 4) -> "TdsFile":
         if len(data) < 8 or data[:4] not in (b"FB09", b"FB0A"):
             raise ValueError(f"not a TDS file (signature {data[:4]!r})")
         tds = cls()
+        tds.ptr_size = ptr_size
         diroff, = struct.unpack_from("<i", data, 4)
         if not (0 < diroff < len(data)):
             raise ValueError("bad TDS directory offset")
@@ -112,20 +154,27 @@ class TdsFile:
         "Boolean": 1, "Byte": 1, "ShortInt": 1, "AnsiChar": 1,
         "Word": 2, "SmallInt": 2, "Char": 2, "WideChar": 2,
         "Integer": 4, "Cardinal": 4, "LongWord": 4, "LongInt": 4,
-        "Single": 4, "Pointer": 4, "AnsiString": 4, "UnicodeString": 4,
-        "string": 4, "ShortString": 4,
+        "Single": 4,
         "Int64": 8, "UInt64": 8, "Double": 8, "Currency": 8,
         "TDateTime": 8, "Extended": 8,
+    }
+
+    _PTR_SIZED = {
+        "Pointer", "AnsiString", "UnicodeString", "string",
+        "WideString", "RawByteString", "UTF8String",
+        "NativeInt", "NativeUInt", "NativeUint", "ShortString",
     }
 
     def _type_size(self, type_idx: int) -> int:
         ttype = self.types_by_self.get(type_idx)
         if ttype is not None:
-            demangled = ttype.name.split("@")[-1]
+            demangled = _demangle(ttype.name).split("@")[-1].split(".")[-1]
+            if demangled in self._PTR_SIZED:
+                return self.ptr_size
             size = self._PRIMITIVE_SIZES.get(demangled)
             if size is not None:
                 return size
-        return 4
+        return self.ptr_size
 
     def _fix_record_offsets(self) -> None:
         """Record-type member offsets are not stored reliably in the
@@ -261,9 +310,14 @@ class TdsFile:
             self.types.append(ttype)
             self.types_by_name.setdefault(type_name, ttype)
             # Demangled alias: last '@'-segment (class name in
-            # namespaced builds, e.g. '@Unit@TClass' -> 'TClass').
+            # namespaced builds, e.g. '@Unit@TClass' -> 'TClass'),
+            # or the Itanium-demangled class name on Win64.
             if "@" in type_name:
                 self.types_by_name.setdefault(type_name.split("@")[-1], ttype)
+            demangled = _demangle(type_name)
+            if demangled != type_name:
+                self.types_by_name.setdefault(demangled, ttype)
+                self.types_by_name.setdefault(demangled.split(".")[-1], ttype)
             for delta in (0, 1, 2):
                 self.types_by_self.setdefault(self_idx - delta, ttype)
 
@@ -309,7 +363,7 @@ class TdsFile:
     def _u32(self, d: bytes, o: int) -> int:
         return struct.unpack_from("<I", d, o)[0]
 
-    _SIZES = {0x16: 24, 0x2E: 24, 0x3E: 24, 0x60: 24, 0x0D: 24, 0x12: 20, 0x10: 18, 0x0E: 16, 0x14: 18}
+    _SIZES = {0x16: 24, 0x2E: 24, 0x3E: 24, 0x60: 24, 0x0D: 24, 0x40: 24, 0x12: 20, 0x10: 18, 0x0E: 16, 0x14: 18}
 
     def _parse_symbol_stream(
         self, data: bytes, off: int, size: int, mod: int, sect_kind: int
@@ -327,9 +381,10 @@ class TdsFile:
             if kind == 0x16 and p + 24 <= end:  # global variable
                 addr, seg, typ, nm, _z = struct.unpack_from("<IIIII", data, p + 4)
                 out.append(TdsSymbol(
-                    self.name(nm), "global", mod, seg, addr, 0, typ, idx))
+                    _clean_global_name(self.name(nm)),
+                    "global", mod, seg, addr, 0, typ, idx))
                 p += 24
-            elif kind in (0x2E, 0x3E, 0x60, 0x0D) and p + 24 <= end:  # procedure
+            elif kind in (0x2E, 0x3E, 0x60, 0x0D, 0x40) and p + 24 <= end:  # procedure
                 addr, seg, typ, nm, _z = struct.unpack_from("<IIIII", data, p + 4)
                 out.append(TdsSymbol(
                     self.name(nm), "proc", mod, seg, addr, 0, typ, idx))
@@ -397,7 +452,7 @@ class TdsFile:
             return False
         if kind == 0x02:
             return True
-        name_off = {0x16: 16, 0x2E: 16, 0x3E: 16, 0x60: 16, 0x0D: 16, 0x12: 12,
+        name_off = {0x16: 16, 0x2E: 16, 0x3E: 16, 0x60: 16, 0x0D: 16, 0x40: 16, 0x12: 12,
                     0x10: 10, 0x14: 10, 0x0E: None}[kind]
         if name_off is None:
             return True
@@ -406,7 +461,7 @@ class TdsFile:
         nm, = struct.unpack_from("<I", data, q + name_off)
         if not (1 <= nm <= len(self.names)):
             return False
-        if kind in (0x16, 0x2E, 0x3E, 0x60, 0x0D):
+        if kind in (0x16, 0x2E, 0x3E, 0x60, 0x0D, 0x40):
             addr, seg = struct.unpack_from("<II", data, q + 4)
             if addr == 0 or not (1 <= seg <= 32):
                 return False

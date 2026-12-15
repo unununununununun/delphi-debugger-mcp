@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .tds import TdsFile
+from .tds import TdsFile, _demangle
 
 try:
     import capstone
@@ -103,6 +103,10 @@ PAGE_READONLY = 0x02
 PAGE_READWRITE = 0x04
 PAGE_EXECUTE_READ = 0x20
 PAGE_EXECUTE_READWRITE = 0x40
+
+MEM_COMMIT = 0x1000
+MEM_RESERVE = 0x2000
+MEM_RELEASE = 0x8000
 
 TH32CS_SNAPTHREAD = 0x00000004
 LIST_MODULES_ALL = 0x03
@@ -369,6 +373,14 @@ WriteProcessMemory = _proto(
 VirtualProtectEx = _proto(
     _k32.VirtualProtectEx, wt.BOOL, wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
     wt.DWORD, ctypes.POINTER(wt.DWORD),
+)
+VirtualAllocEx = _proto(
+    _k32.VirtualAllocEx, ctypes.c_void_p, wt.HANDLE, ctypes.c_void_p,
+    ctypes.c_size_t, wt.DWORD, wt.DWORD,
+)
+VirtualFreeEx = _proto(
+    _k32.VirtualFreeEx, wt.BOOL, wt.HANDLE, ctypes.c_void_p,
+    ctypes.c_size_t, wt.DWORD,
 )
 VirtualQueryEx = _proto(
     _k32.VirtualQueryEx, wt.DWORD, wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
@@ -1479,7 +1491,9 @@ class Win32Debugger:
         candidate = self.exe_path.with_suffix(".tds")
         if candidate.exists():
             try:
-                self.tds = TdsFile.parse(candidate.read_bytes())
+                self.tds = TdsFile.parse(
+                    candidate.read_bytes(), ptr_size=self.ptr_size
+                )
                 self.tds_path = candidate
                 self._log_event(
                     "tds", f"Loaded {candidate} ({len(self.tds.symbols)} symbols)"
@@ -1895,6 +1909,305 @@ class Win32Debugger:
             if len(out) >= limit:
                 break
         return out
+
+    def find_procs(
+        self, pattern: str, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Procedure symbols matching pattern (TDS procs first, then
+        map publics), with runtime addresses in the main module."""
+        self._require_session()
+        seen: set[int] = set()
+        out: list[dict[str, Any]] = []
+        low = pattern.lower()
+
+        def _add(name: str, addr: int | None) -> None:
+            if addr is not None:
+                if addr in seen:
+                    return
+                seen.add(addr)
+            out.append({
+                "name": name,
+                "address": hex(addr) if addr is not None else None,
+            })
+
+        if self.tds is not None:
+            for sym in self.tds.symbols:
+                if sym.kind == "proc" and low in sym.name.lower():
+                    _add(_demangle(sym.name), self._tds_global_addr(sym))
+        main = self._find_main_module()
+        if self.map is not None and main is not None:
+            for key, (seg, off, orig) in self.map.publics.items():
+                if low in key:
+                    addr = self.map.runtime_addr(
+                        seg, off, main.base, self.image_base_pref
+                    )
+                    _add(orig, addr)
+        out.sort(key=lambda e: e["name"].lower())
+        return out[:limit]
+
+    def call_function(
+        self,
+        address: int | None = None,
+        symbol: str | None = None,
+        args: list | None = None,
+        timeout_s: float = 30.0,
+    ) -> dict[str, Any]:
+        """Call a function in the stopped debuggee on the current thread.
+
+        Saves the thread context, sets up registers/stack per the
+        target calling convention (Win32 register: EAX/EDX/ECX + stack
+        args; Win64: RCX/RDX/R8/R9 + shadow space + stack), points RIP
+        at the function with a sentinel INT3 page as return address,
+        and runs until the sentinel hits. The original context is
+        then restored, so debugging resumes where it stopped. If a
+        user breakpoint or unhandled exception interrupts the call,
+        the context is NOT restored and the result reports the stop.
+        Arguments are ints/strings: {"string": "..."} allocates a
+        UnicodeString buffer (freed on return - values retained by
+        the callee will dangle).
+        """
+        if threading.get_ident() != self._engine_tid:
+            return self._run_on_engine_thread(
+                self.call_function, address, symbol, args, timeout_s
+            )
+        with self._lock:
+            return self._call_function_inner(
+                address, symbol, args or [], timeout_s
+            )
+
+    def _call_function_inner(
+        self,
+        address: int | None,
+        symbol: str | None,
+        args: list,
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        self._require_session()
+        tid = self.current_tid
+        if tid is None or self.pending is None or self.exited:
+            raise DebuggerError(
+                "debug_call requires a stopped thread "
+                "(hit a breakpoint first)"
+            )
+        target = address
+        if target is None:
+            if not symbol:
+                raise DebuggerError("address or symbol required")
+            target = self.resolve_symbol(symbol)
+            if target is None and self.tds is not None:
+                for sym in self.tds.symbols:
+                    if sym.kind != "proc":
+                        continue
+                    if (
+                        sym.name.lower() == symbol.lower()
+                        or _demangle(sym.name).lower() == symbol.lower()
+                    ):
+                        target = self._tds_global_addr(sym)
+                        break
+            if target is None:
+                raise DebuggerError(f"Cannot resolve function: {symbol}")
+        target = int(target)
+
+        def alloc(size: int) -> int:
+            base = VirtualAllocEx(
+                self.process_handle, None, size,
+                MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+            )
+            if not base:
+                raise DebuggerError(f"VirtualAllocEx failed: {_win_error()}")
+            return int(base)
+
+        def free_all(addrs: list[int]) -> None:
+            for a in addrs:
+                VirtualFreeEx(
+                    self.process_handle, ctypes.c_void_p(a), 0, MEM_RELEASE
+                )
+
+        allocs: list[int] = []
+        ctx, handle = self._get_context(tid, suspend=False)
+        saved = type(ctx)()
+        ctypes.memmove(
+            ctypes.byref(saved), ctypes.byref(ctx), ctypes.sizeof(ctx)
+        )
+        saved_stop = self.last_stop
+        try:
+            sentinel = alloc(4096)
+            allocs.append(sentinel)
+            self.write_memory_bytes(sentinel, b"\xcc")
+            values: list[int] = []
+            for a in args:
+                if isinstance(a, dict) and "string" in a:
+                    text = str(a["string"])
+                    buf = alloc(8 + (len(text) + 1) * 2)
+                    allocs.append(buf)
+                    header = struct.pack("<II", 0xFFFFFFFF, len(text))
+                    payload = header + text.encode("utf-16-le") + b"\x00\x00"
+                    self.write_memory_bytes(buf, payload)
+                    values.append(buf + 8)
+                elif isinstance(a, dict) and "int" in a:
+                    values.append(int(a["int"]))
+                else:
+                    values.append(int(a))
+            if self.target32:
+                stack_args = values[3:]
+                new_esp = (int(ctx.Esp) - 4 * (len(stack_args) + 1)) & 0xFFFFFFFF
+                self.write_memory_bytes(
+                    new_esp, struct.pack("<I", sentinel & 0xFFFFFFFF)
+                )
+                for i, v in enumerate(stack_args):
+                    self.write_memory_bytes(
+                        new_esp + 4 + 4 * i, struct.pack("<I", v & 0xFFFFFFFF)
+                    )
+                if len(values) > 0:
+                    ctx.Eax = values[0] & 0xFFFFFFFF
+                if len(values) > 1:
+                    ctx.Edx = values[1] & 0xFFFFFFFF
+                if len(values) > 2:
+                    ctx.Ecx = values[2] & 0xFFFFFFFF
+                ctx.Esp = new_esp
+            else:
+                # At function entry [rsp] holds the return address,
+                # the 32-byte shadow space follows at rsp+8, and stack
+                # arguments start at rsp+40. Entry rsp must be 8 mod 16.
+                stack_args = values[4:]
+                new_rsp = (
+                    (int(ctx.Rsp) - 40 - 8 * len(stack_args)) & ~0xF
+                ) - 8
+                self.write_memory_bytes(
+                    new_rsp, struct.pack("<Q", sentinel)
+                )
+                for i, v in enumerate(stack_args):
+                    self.write_memory_bytes(
+                        new_rsp + 40 + 8 * i,
+                        struct.pack("<Q", v & 0xFFFFFFFFFFFFFFFF),
+                    )
+                if len(values) > 0:
+                    ctx.Rcx = values[0] & 0xFFFFFFFFFFFFFFFF
+                if len(values) > 1:
+                    ctx.Rdx = values[1] & 0xFFFFFFFFFFFFFFFF
+                if len(values) > 2:
+                    ctx.R8 = values[2] & 0xFFFFFFFFFFFFFFFF
+                if len(values) > 3:
+                    ctx.R9 = values[3] & 0xFFFFFFFFFFFFFFFF
+                ctx.Rsp = new_rsp
+            self._ctx_set_ip(ctx, target)
+            # Clear any pending single-step state from pass-over prep:
+            # the hijacked context replaces it wholesale.
+            self._ctx_set_eflags_tf(ctx, False)
+            self._bp_step.pop(tid, None)
+            self._set_context(handle, ctx)
+        except Exception:
+            free_all(allocs)
+            self._release_context_thread(handle)
+            raise
+
+        pend = self.pending
+        self.pending = None
+        if not self._try_continue(pend.pid, pend.tid, pend.disposition):
+            self.pending = pend
+
+        outcome: dict[str, Any] = {"outcome": "timeout"}
+        deadline = time.monotonic() + timeout_s
+        broke_in = False
+        while True:
+            now = time.monotonic()
+            if now >= deadline and not broke_in:
+                DebugBreakProcess(self.process_handle)
+                broke_in = True
+            evt = self._wait_event(100)
+            if evt is None:
+                if self.pending is not None:
+                    self._continue_pending()
+                if broke_in and now >= deadline + 5.0:
+                    break
+                continue
+            code = int(evt.dwDebugEventCode)
+            etid = int(evt.dwThreadId)
+            if code == EXCEPTION_DEBUG_EVENT:
+                self.threads.add(etid)
+                exc = evt.u.Exception
+                exc_code = int(exc.ExceptionRecord.ExceptionCode)
+                exc_addr = int(exc.ExceptionRecord.ExceptionAddress or 0)
+                if (
+                    exc_code in (STATUS_BREAKPOINT, STATUS_WX86_BREAKPOINT)
+                    and exc_addr == sentinel
+                    and etid == tid
+                ):
+                    outcome = {"outcome": "returned"}
+                    self.pending = _PendingEvent(
+                        self.pid, etid, code, DBG_CONTINUE
+                    )
+                    break
+                if exc_code in (STATUS_BREAKPOINT, STATUS_WX86_BREAKPOINT):
+                    self.pending = _PendingEvent(
+                        self.pid, etid, code, DBG_CONTINUE
+                    )
+                    if broke_in:
+                        outcome = {"outcome": "timeout"}
+                    else:
+                        outcome = {
+                            "outcome": "breakpoint",
+                            "address": hex(exc_addr),
+                        }
+                        self.last_stop = self._make_stop(
+                            "breakpoint", etid, exc_addr
+                        )
+                    break
+                if exc_code in (STATUS_SINGLE_STEP, STATUS_WX86_SINGLE_STEP):
+                    if not self._try_continue(self.pid, etid, DBG_CONTINUE):
+                        self.pending = _PendingEvent(
+                            self.pid, etid, code, DBG_CONTINUE
+                        )
+                    continue
+                first = int(exc.dwFirstChance) != 0
+                self._log_event(
+                    "exception",
+                    f"call: 0x{exc_code:08X} at 0x{exc_addr:X} "
+                    f"first_chance={first}",
+                )
+                if first:
+                    if not self._try_continue(self.pid, etid, DBG_CONTINUE):
+                        self.pending = _PendingEvent(
+                            self.pid, etid, code, DBG_CONTINUE
+                        )
+                    continue
+                self.pending = _PendingEvent(
+                    self.pid, etid, code, DBG_CONTINUE
+                )
+                outcome = {
+                    "outcome": "exception",
+                    "code": hex(exc_code),
+                    "address": hex(exc_addr),
+                }
+                self.last_stop = self._make_stop("exception", etid, exc_addr)
+                break
+            if code == EXIT_PROCESS_DEBUG_EVENT:
+                outcome = {"outcome": "exited"}
+                break
+            self._handle_non_exception_event(evt)
+
+        result_val: int | None = None
+        if outcome["outcome"] in ("returned", "timeout"):
+            try:
+                regs_now = self.registers(tid)
+                result_val = regs_now.get("rax" if not self.target32 else "eax")
+            except DebuggerError:
+                pass
+            try:
+                self._set_context(handle, saved)
+                self.current_tid = tid
+                self.last_stop = saved_stop
+            except DebuggerError as exc:
+                self._log_event(
+                    "exception", f"call context restore failed: {exc}"
+                )
+            free_all(allocs)
+        self._release_context_thread(handle)
+        return {
+            "target": hex(target),
+            **outcome,
+            "result": hex(result_val) if result_val is not None else None,
+        }
 
     def _annotate(self, addr: int) -> dict[str, Any]:
         """Module + offset, symbol and file:line for an address."""
@@ -3760,6 +4073,38 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
         (default: Self of the current procedure) with live values."""
         try:
             result = await asyncio.to_thread(engine().fields, base)
+        except DebuggerError as exc:
+            return _json({"error": str(exc)})
+        return _json(result)
+
+    @mcp.tool()
+    async def debug_find_procs(pattern: str, limit: int = 50) -> str:
+        """Search procedure symbols (TDS + map publics) by name
+        substring: names with runtime addresses in the main module."""
+        try:
+            result = await asyncio.to_thread(
+                engine().find_procs, pattern, int(limit)
+            )
+        except DebuggerError as exc:
+            return _json({"error": str(exc)})
+        return _json({"procedures": result})
+
+    @mcp.tool()
+    async def debug_call(
+        address: int | None = None,
+        symbol: str | None = None,
+        args: list | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> str:
+        """Call a function in the stopped debuggee (no UI input needed):
+        args are ints or {"string": "..."} (allocated UnicodeString,
+        freed on return). The original context is restored afterwards
+        unless a breakpoint/exception interrupts the call."""
+        try:
+            result = await asyncio.to_thread(
+                engine().call_function, address, symbol, args or [],
+                float(timeout_seconds),
+            )
         except DebuggerError as exc:
             return _json({"error": str(exc)})
         return _json(result)

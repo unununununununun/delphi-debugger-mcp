@@ -95,7 +95,7 @@ Configuration via environment (or `--project-dir` / `--delphi-bin-path` CLI flag
 - `DELPHI_BIN_PATH` — RAD Studio `bin` directory (takes precedence over `DELPHI_PATH\bin`)
 - `DELPHI_PATH` — RAD Studio root; `bin` is derived from it
 
-## Tools (32)
+## Tools (34)
 
 **Compilation**
 
@@ -108,7 +108,7 @@ Configuration via environment (or `--project-dir` / `--delphi-bin-path` CLI flag
 
 **Execution control**
 
-- `debug_continue`, `debug_interrupt`, `debug_step_into`, `debug_step_line`, `debug_step_over`, `debug_step_out`
+- `debug_continue`, `debug_interrupt`, `debug_step_into`, `debug_step_line`, `debug_step_over`, `debug_step_out`, `debug_call` (invoke a function in the stopped process without UI input)
 
 **Breakpoints**
 
@@ -123,6 +123,7 @@ Configuration via environment (or `--project-dir` / `--delphi-bin-path` CLI flag
 - `debug_variables` — locals/params of the current procedure with live values (from `.tds`)
 - `debug_globals` — globals matching a name pattern with addresses and values (from `.tds`)
 - `debug_fields` — fields of an object/record variable with live values (from `.tds` types)
+- `debug_find_procs` — search procedure symbols by name substring, with runtime addresses
 
 ## Typical agent session
 
@@ -135,8 +136,8 @@ Configuration via environment (or `--project-dir` / `--delphi-bin-path` CLI flag
 
 ## Limitations
 
-- **Win32 targets are fully supported and tested.** Core debugging (breakpoints, stepping, registers, memory, threads) also works for Win64 processes, but **TDS variable decoding for Win64 (register-variable codes, record layout) is not complete yet — Win64 symbol support is coming soon.** On Win64, stack traces without frame pointers are heuristic (flagged in the output).
-- Variable/field names require the `.tds` file next to the executable; register variables are read on Win32 (CV register codes) — see above for Win64.
+- **Win32 targets are fully supported and tested.** Core debugging (breakpoints, stepping, registers, memory, threads) also works for Win64 processes, and TDS globals, types, fields and record layouts decode on Win64 too — but **register-variable values on Win64 are not decoded yet (Win64 register symbol support is coming soon).** On Win64, stack traces without frame pointers are heuristic (flagged in the output).
+- Variable/field names require the `.tds` file next to the executable; register variables are read on Win32 targets (CV register codes).
 - Object fields are resolved through TDS type information; published RTTI properties are not evaluated.
 - Values of string variables are decoded in the inspection tools; `debug_eval` always returns integers (read the pointer, then dereference).
 - Windows only.
