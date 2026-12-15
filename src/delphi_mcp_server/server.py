@@ -171,7 +171,22 @@ class DelphiMCPServer:
                 from. Overrides DELPHI_BIN_PATH env var; when unset the
                 bin folder is derived from DELPHI_PATH.
         """
-        self.mcp = FastMCP("delphi-debugger")
+        self.mcp = FastMCP(
+            "delphi-debugger",
+            instructions=(
+                "Delphi debugger + compiler MCP server. Typical flow: "
+                "debug_launch (or debug_attach), debug_set_breakpoint by "
+                "file+line, debug_continue, then inspect with "
+                "debug_variables/debug_fields/debug_eval/debug_stack and "
+                "step with debug_step_line/debug_step_into/debug_step_over. "
+                "Variable names require a .tds next to the exe (dcc32 -VT); "
+                "file+line breakpoints require a detailed .map "
+                "(DCC_MapFile=3 / dcc32 -GD -M). debug_call invokes a "
+                "function in the stopped process without UI input. "
+                "Always debug_detach when done; the process is frozen "
+                "while stopped. One debug session at a time."
+            ),
+        )
         self.project_dir = project_dir
 
         # Dedicated logger with a file handler. logging.basicConfig is a
