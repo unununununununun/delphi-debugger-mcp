@@ -30,6 +30,7 @@ import asyncio
 import ctypes
 import ctypes.wintypes as wt
 import json
+import os
 import queue
 import re
 import struct
@@ -269,7 +270,7 @@ class CONTEXT64(ctypes.Structure):
         ("P4Home", ctypes.c_ulonglong), ("P5Home", ctypes.c_ulonglong), ("P6Home", ctypes.c_ulonglong),
         ("ContextFlags", wt.DWORD), ("MxCsr", wt.DWORD),
         ("SegCs", wt.WORD), ("SegDs", wt.WORD), ("SegEs", wt.WORD),
-        ("SegFs", wt.WORD), ("SegSs", wt.WORD),
+        ("SegFs", wt.WORD), ("SegGs", wt.WORD), ("SegSs", wt.WORD),
         ("EFlags", wt.DWORD),
         ("Dr0", ctypes.c_ulonglong), ("Dr1", ctypes.c_ulonglong), ("Dr2", ctypes.c_ulonglong),
         ("Dr3", ctypes.c_ulonglong), ("Dr6", ctypes.c_ulonglong), ("Dr7", ctypes.c_ulonglong),
@@ -280,7 +281,7 @@ class CONTEXT64(ctypes.Structure):
         ("R11", ctypes.c_ulonglong), ("R12", ctypes.c_ulonglong), ("R13", ctypes.c_ulonglong),
         ("R14", ctypes.c_ulonglong), ("R15", ctypes.c_ulonglong),
         ("Rip", ctypes.c_ulonglong),
-        ("FltSave", M128A * 26),  # union FxSave/legacy area (size matters)
+        ("FltSave", ctypes.c_ubyte * 512),  # FXSAVE area (512 bytes)
         ("VectorRegister", M128A * 26),
         ("VectorControl", ctypes.c_ulonglong),
         ("DebugControl", ctypes.c_ulonglong),
@@ -964,6 +965,9 @@ class _ModuleRecord:
     size: int
 
 
+_DISPATCH_DEBUG = bool(os.environ.get("DELPHI_DISPATCH_DEBUG"))
+
+
 class Win32Debugger:
     """Synchronous Win32 Debug API engine (one debug session at a time)."""
 
@@ -988,12 +992,19 @@ class Win32Debugger:
                 if item is None:
                     break
                 fn, args, kwargs, done, box = item
+                if _DISPATCH_DEBUG:
+                    os.write(2, f"[disp] inst={id(self):#x} DEQUEUE "
+                                f"tid={threading.get_ident()} "
+                                f"fn={getattr(fn, '__name__', fn)}\n".encode())
                 try:
                     box["result"] = fn(*args, **kwargs)
                 except BaseException as exc:  # forwarded to the caller
                     box["exc"] = exc
                 finally:
                     done.set()
+                    if _DISPATCH_DEBUG:
+                        os.write(2, f"[disp] inst={id(self):#x} DONE "
+                                    f"tid={threading.get_ident()}\n".encode())
 
         self._engine_thread = threading.Thread(
             target=_engine_loop, name="win32dbg", daemon=True
@@ -1019,8 +1030,19 @@ class Win32Debugger:
             return fn(*args, **kwargs)
         done = threading.Event()
         box: dict[str, Any] = {}
+        if _DISPATCH_DEBUG:
+            os.write(2, f"[disp] inst={id(self):#x} ENQUEUE "
+                        f"caller={threading.get_ident()} "
+                        f"engine_tid={self._engine_tid} "
+                        f"q={id(self._engine_queue):#x} "
+                        f"fn={getattr(fn, '__name__', fn)}\n".encode())
         self._engine_queue.put((fn, args, kwargs, done, box))
-        done.wait()
+        while not done.wait(5.0):
+            if not self._engine_thread.is_alive():
+                raise DebuggerError(
+                    "engine thread died while dispatching "
+                    f"{getattr(fn, '__name__', fn)}"
+                )
         if "exc" in box:
             raise box["exc"]
         return box["result"]
@@ -1660,10 +1682,15 @@ class Win32Debugger:
         return self._tds_read_var(sym, regs)
 
     def _tds_read_var(self, sym, regs: dict[str, int]) -> int | None:
+        size = self.ptr_size
+        if self.tds is not None:
+            size = min(
+                self.tds._CV_PRIMITIVE_SIZES.get(sym.type_idx, self.ptr_size), 8
+            )
         if sym.kind == "stackvar":
             ebp = regs["rbp" if not self.target32 else "ebp"]
             try:
-                return self.read_int(ebp + sym.ebp_offset, self.ptr_size)
+                return self.read_int(ebp + sym.ebp_offset, size)
             except DebuggerError:
                 return None
         if sym.kind == "global":
@@ -1671,7 +1698,7 @@ class Win32Debugger:
             if addr is None:
                 return None
             try:
-                return self.read_int(addr, self.ptr_size)
+                return self.read_int(addr, size)
             except DebuggerError:
                 return None
         if sym.kind == "regvar":
@@ -1819,7 +1846,8 @@ class Win32Debugger:
         if obj is None:
             raise DebuggerError(f"Cannot read the address of '{base_name}'")
         out = []
-        for member in ttype.members:
+        sizes = self.tds.member_sizes(ttype)
+        for member, msize in zip(ttype.members, sizes):
             slot = obj + base_off + member.offset
             skind = self.tds.string_types.get(member.type_idx)
             text = self._tds_read_string(slot, skind) if skind else None
@@ -1827,7 +1855,7 @@ class Win32Debugger:
                 value: Any = text
             else:
                 try:
-                    value = hex(self.read_int(slot, self.ptr_size))
+                    value = hex(self.read_int(slot, msize))
                 except DebuggerError:
                     value = None
             out.append({

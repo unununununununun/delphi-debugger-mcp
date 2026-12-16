@@ -48,6 +48,12 @@ def _clean_global_name(name: str) -> str:
     return name
 
 
+# Byte signatures of member records (see TdsFile._parse_types): the
+# F2 F1 pad at +6, and the record-member variant (sub 0x0204, 0x0406).
+_RE_MEMBER_PAD = re.compile(rb"\xf2\xf1")
+_RE_RECORD_MEMBER = re.compile(rb"\x04\x02\x06\x04")
+
+
 def _demangle(name: str) -> str:
     """Minimal Itanium demangling for Borland x64 symbol names:
     _ZN<len><seg><len><seg>...E -> seg.seg..., _ZTRN... strips the
@@ -165,6 +171,43 @@ class TdsFile:
         "NativeInt", "NativeUInt", "NativeUint", "ShortString",
     }
 
+    # CodeView primitive type indexes (< 0x1000) -> size in bytes.
+    _CV_PRIMITIVE_SIZES = {
+        0x10: 1, 0x20: 1, 0x30: 1, 0x68: 1, 0x69: 1, 0x70: 1,
+        0x11: 2, 0x21: 2, 0x31: 2, 0x71: 2, 0x72: 2, 0x73: 2, 0x7A: 2,
+        0x12: 4, 0x22: 4, 0x32: 4, 0x74: 4, 0x75: 4, 0x40: 4, 0x7B: 4,
+        0x13: 8, 0x23: 8, 0x33: 8, 0x76: 8, 0x77: 8, 0x41: 8,
+    }
+
+    @staticmethod
+    def _numeric_leaf(data: bytes, q: int, end: int) -> int:
+        """CodeView numeric leaf: values >= 0x8000 are type tags
+        followed by the real value (LF_USHORT/LF_LONG/LF_ULONG)."""
+        if q + 2 > end:
+            return 0
+        val, = struct.unpack_from("<H", data, q)
+        if val < 0x8000:
+            return val
+        if val in (0x8001, 0x8002) and q + 4 <= end:
+            return struct.unpack_from("<H", data, q + 2)[0]
+        if val in (0x8003, 0x8004) and q + 6 <= end:
+            return struct.unpack_from("<I", data, q + 2)[0]
+        return 0
+
+    def member_sizes(self, ttype: TdsType) -> list[int]:
+        """Best-effort byte size of each member, for reading values:
+        primitive size when known, else the gap to the next member
+        (method pointers are 2 pointers wide), capped at 8."""
+        sizes = []
+        members = ttype.members
+        for i, mem in enumerate(members):
+            size = self._CV_PRIMITIVE_SIZES.get(mem.type_idx)
+            if size is None:
+                gap = members[i + 1].offset - mem.offset if i + 1 < len(members) else 0
+                size = gap if gap in (1, 2, 4, 8) else self.ptr_size
+            sizes.append(min(size, 8))
+        return sizes
+
     def _type_size(self, type_idx: int) -> int:
         ttype = self.types_by_self.get(type_idx)
         if ttype is not None:
@@ -177,11 +220,17 @@ class TdsFile:
         return self.ptr_size
 
     def _fix_record_offsets(self) -> None:
-        """Record-type member offsets are not stored reliably in the
-        member records; recompute them cumulatively from type sizes
-        with natural alignment."""
+        """Fallback for record types whose stored member offsets look
+        broken (not increasing): recompute them cumulatively from type
+        sizes with natural alignment. With the offset read from the
+        right place the stored values are normally exact."""
         for ttype in self.types:
             if ttype.sub != 5:
+                continue
+            offs = [m.offset for m in ttype.members]
+            if offs and offs[0] == 0 and all(
+                a < b for a, b in zip(offs, offs[1:])
+            ):
                 continue
             running = 0
             for member in ttype.members:
@@ -253,8 +302,17 @@ class TdsFile:
         """
         end = off + size
         cand: dict[int, TdsMember] = {}
-        p = off
-        while p + 20 <= end:
+        # Find candidate records with C-speed byte searches instead of
+        # testing every offset in Python (the byte-by-byte loop was the
+        # bulk of .tds load time on large projects).
+        starts: set[int] = set()
+        for m in _RE_MEMBER_PAD.finditer(data, off + 6, end):
+            if m.start() + 14 <= end:
+                starts.add(m.start() - 6)
+        for m in _RE_RECORD_MEMBER.finditer(data, off + 4, end):
+            if m.start() + 16 <= end:
+                starts.add(m.start() - 4)
+        for p in sorted(starts):
             flags, = struct.unpack_from("<H", data, p + 8)
             if (
                 struct.unpack_from("<H", data, p + 6)[0] == 0xF1F2
@@ -262,7 +320,12 @@ class TdsFile:
             ):
                 nm, = struct.unpack_from("<I", data, p + 16)
                 if 1 <= nm <= len(self.names):
-                    moff, = struct.unpack_from("<H", data, p + 4)
+                    # The leaf (0x0406 field, 0x0408 method, ...) starts at
+                    # p+8 after the F2 F1 pad; its offset is the numeric
+                    # leaf 8 bytes after the name index. Reading the u16 at
+                    # p+4 took the *previous* member's offset, which shifted
+                    # every field after a method pointer (8 bytes) by one.
+                    moff = self._numeric_leaf(data, p + 24, end)
                     typ, = struct.unpack_from("<I", data, p + 10)
                     cand[p] = TdsMember(
                         self.names[nm - 1], moff, typ, flags)
@@ -275,8 +338,9 @@ class TdsFile:
                 nm, = struct.unpack_from("<I", data, p + 14)
                 if 1 <= nm <= len(self.names):
                     typ, = struct.unpack_from("<I", data, p + 8)
-                    cand[p] = TdsMember(self.names[nm - 1], 0, typ, flags)
-            p += 1
+                    # Same leaf, no pad: offset 8 bytes after the name.
+                    moff = self._numeric_leaf(data, p + 22, end)
+                    cand[p] = TdsMember(self.names[nm - 1], moff, typ, 0x0406)
         if not cand:
             return
         # Group into runs: stride 20, one 20-byte gap tolerated
@@ -300,26 +364,44 @@ class TdsFile:
             if header is None:
                 continue
             self_idx, type_name, sub = header
-            members = [cand[p] for p in run]
+            # Methods (0x0408) keep the run contiguous but are not
+            # data fields; debug_fields listed them with garbage.
+            members = [cand[p] for p in run if cand[p].flags == 0x0406]
+            if sub == 4:
+                # Stored offsets include the VMT slot; members keep the
+                # offset within the instance data (callers add ptr_size).
+                for mem in members:
+                    mem.offset = max(0, mem.offset - self.ptr_size)
             ttype = by_self.get(self_idx)
             if ttype is not None:
                 ttype.members.extend(members)
-                continue
-            ttype = TdsType(type_name, self_idx, sub, members)
-            by_self[self_idx] = ttype
-            self.types.append(ttype)
-            self.types_by_name.setdefault(type_name, ttype)
-            # Demangled alias: last '@'-segment (class name in
-            # namespaced builds, e.g. '@Unit@TClass' -> 'TClass'),
-            # or the Itanium-demangled class name on Win64.
-            if "@" in type_name:
-                self.types_by_name.setdefault(type_name.split("@")[-1], ttype)
-            demangled = _demangle(type_name)
-            if demangled != type_name:
-                self.types_by_name.setdefault(demangled, ttype)
-                self.types_by_name.setdefault(demangled.split(".")[-1], ttype)
-            for delta in (0, 1, 2):
-                self.types_by_self.setdefault(self_idx - delta, ttype)
+            else:
+                ttype = TdsType(type_name, self_idx, sub, members)
+                by_self[self_idx] = ttype
+                self.types.append(ttype)
+                self.types_by_name.setdefault(type_name, ttype)
+                # Demangled alias: last '@'-segment (class name in
+                # namespaced builds, e.g. '@Unit@TClass' -> 'TClass'),
+                # or the Itanium-demangled class name on Win64.
+                if "@" in type_name:
+                    self.types_by_name.setdefault(type_name.split("@")[-1], ttype)
+                demangled = _demangle(type_name)
+                if demangled != type_name:
+                    self.types_by_name.setdefault(demangled, ttype)
+                    self.types_by_name.setdefault(demangled.split(".")[-1], ttype)
+                for delta in (0, 1, 2):
+                    self.types_by_self.setdefault(self_idx - delta, ttype)
+            # Hybrid sanity: a leaf reading past the next record (e.g.
+            # last field before a method member) can produce garbage;
+            # fall back to cumulative layout for implausible jumps.
+            # Idempotent for already-merged member lists.
+            prev_off = 0
+            prev_size = 0
+            for mem in ttype.members:
+                if mem.offset < prev_off or mem.offset > prev_off + 64:
+                    mem.offset = prev_off + prev_size
+                prev_off = mem.offset
+                prev_size = self._type_size(mem.type_idx)
 
     def _find_type_header(self, data: bytes, run_start: int, sect_off: int):
         """Nearest kind-0x1C type header before a member run."""
@@ -384,16 +466,22 @@ class TdsFile:
                     _clean_global_name(self.name(nm)),
                     "global", mod, seg, addr, 0, typ, idx))
                 p += 24
-            elif kind == 0x2E and sub == 0x0204 and p + 48 <= end:  # extended procedure record (48 bytes)
+            elif kind == 0 and sub == 0 and p + 8 <= end and struct.unpack_from("<H", data, p + 6)[0] in (0x0204, 0x0205):
+                # 4-byte zero marker in front of an extended proc record
+                # (first record of a unit stream).
+                p += 4
+                continue
+            elif sub in (0x0204, 0x0205) and p + 49 <= end and self._ext_proc_ok(data, p):
+                # Extended procedure record: addr/seg/type/name at +28..+40;
+                # sub 0x0205 carries an inline length-prefixed name at +48.
                 addr, seg, typ, nm = struct.unpack_from("<IIII", data, p + 28)
-                if addr == 0 or not (1 <= seg <= 32) or not (1 <= nm <= len(self.names)):
-                    # Not a genuine extended record: treat as a plain
-                    # 24-byte scope record and move on.
-                    p += 24
-                else:
-                    out.append(TdsSymbol(
-                        self.name(nm), "proc", mod, seg, addr, 0, typ, idx))
-                    p += 48
+                ln = data[p + 48] if sub == 0x0205 else 0
+                inline = data[p + 49:p + 49 + ln].decode("latin1") if ln else ""
+                valid = bool(inline) and all(32 <= ord(c) < 127 for c in inline)
+                out.append(TdsSymbol(
+                    inline if valid else self.name(nm),
+                    "proc", mod, seg, addr, 0, typ, idx))
+                p += 49 + ln if valid else 48
             elif kind in (0x2E, 0x3E, 0x60, 0x0D, 0x40) and p + 24 <= end:  # procedure
                 addr, seg, typ, nm, _z = struct.unpack_from("<IIIII", data, p + 4)
                 out.append(TdsSymbol(
@@ -452,6 +540,10 @@ class TdsFile:
                 continue
             idx += 1
         return out
+
+    def _ext_proc_ok(self, data: bytes, p: int) -> bool:
+        addr, seg, _typ, nm = struct.unpack_from("<IIII", data, p + 28)
+        return addr != 0 and 1 <= seg <= 32 and 1 <= nm <= len(self.names)
 
     def _plausible(self, data: bytes, q: int, end: int) -> bool:
         """Sanity-check a record start: known kind, nameIdx in range,
