@@ -402,10 +402,16 @@ class TdsFile:
             # last field before a method member) can produce garbage;
             # fall back to cumulative layout for implausible jumps.
             # Idempotent for already-merged member lists.
+            # The first member is never rewritten: in a descendant class it
+            # starts after all inherited fields (TForm descendants at ~0x3CC),
+            # and a 64-byte jump limit is legal after arrays, records and
+            # ShortStrings. Only a decreasing or absurd offset is garbage.
             prev_off = 0
             prev_size = 0
-            for mem in ttype.members:
-                if mem.offset < prev_off or mem.offset > prev_off + 64:
+            for i, mem in enumerate(ttype.members):
+                if i > 0 and (
+                    mem.offset < prev_off or mem.offset - prev_off > 0x100000
+                ):
                     mem.offset = prev_off + prev_size
                 prev_off = mem.offset
                 prev_size = self._type_size(mem.type_idx)

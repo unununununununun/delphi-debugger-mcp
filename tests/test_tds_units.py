@@ -36,6 +36,15 @@ type
     procedure ZZMethod(AZZParam: Integer; AZZStr: string);
   end;
 
+  TZZBig = class
+    FZZBuf: array[0..99] of Byte;
+    FZZAfter: Integer;
+  end;
+
+  TZZDerived = class(TZZBig)
+    FZZDerived: Integer;
+  end;
+
   TZZLogProc = procedure(const S: string) of object;
   TZZStopFunc = function: Boolean of object;
 
@@ -57,6 +66,7 @@ var
   ZZGlobalRec: TZZRec;
   ZZGlobalEnum: TZZMode;
   QQGlobalEv: TZZEvClass;
+  QQGlobalDerived: TZZDerived;
 
 procedure TZZEvClass.ZZEvMethod;
 begin
@@ -104,6 +114,8 @@ begin
   ZZGlobalObj.ZZMethod(ZZGlobalInt, ZZGlobalStr);
   ZZGlobalRec.ZZRecInt := 7;
   QQProc5(1, 2, 3, 4, 5);
+  QQGlobalDerived := TZZDerived.Create;
+  QQGlobalDerived.FZZDerived := 1;
   QQGlobalEv := TZZEvClass.Create;
   QQGlobalEv.ZZEvMethod;
   ZZGlobalInt := Sum3(1, 2, 3, 4, 5);
@@ -490,3 +502,13 @@ def test_class_offsets_after_method_pointers(tds):
     assert sizes["FZZFlag"] == 1
     assert sizes["FZZId"] == 8
     assert sizes["FZZConn"] == 4
+
+
+def test_offsets_after_large_member_and_in_descendant(tds):
+    # A field after a 100-byte array and the first own field of a
+    # descendant both jump more than 64 bytes; the sanity fallback must
+    # keep their real offsets (relative to the first field, VMT excluded).
+    big = {m.name: m.offset for m in tds.types_by_name["TZZBig"].members}
+    assert big == {"FZZBuf": 0, "FZZAfter": 100}, big
+    der = {m.name: m.offset for m in tds.types_by_name["TZZDerived"].members}
+    assert der == {"FZZDerived": 104}, der
