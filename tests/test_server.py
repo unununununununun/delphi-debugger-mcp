@@ -104,6 +104,12 @@ def test_decode_utf8_and_cp1251():
     assert decode_output(b"").strip() == ""
 
 
+def test_decode_cp866_and_bom():
+    # Console tools may print in the OEM code page regardless of locale.
+    assert decode_output("Ошибка компиляции".encode("cp866")) == "Ошибка компиляции"
+    assert decode_output(b"\xef\xbb\xbfok") == "ok"
+
+
 def test_normalize_platform():
     assert normalize_platform(None) == "Win32"
     assert normalize_platform("win32") == "Win32"
@@ -339,3 +345,70 @@ def test_compile_dproj_debug_release_separate_outputs(tmp_path):
     # Map forced by the server must contain line numbers (DCC_MapFile=3).
     map_text = (tmp_path / "Win32" / "Debug" / "App.map").read_text(errors="ignore")
     assert "Line numbers" in map_text
+
+
+DPROJ_CFG = """<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Config Condition="'$(Config)'==''">Debug</Config>
+    <Platform Condition="'$(Platform)'==''">Win32</Platform>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Config)'=='Base' or '$(Base)'!=''">
+    <Base>true</Base>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Config)'=='DebugFast' or '$(Cfg_3)'!=''">
+    <Cfg_3>true</Cfg_3>
+    <Base>true</Base>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Config)'=='Debug' or '$(Cfg_1)'!=''">
+    <Cfg_1>true</Cfg_1>
+    <Base>true</Base>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Config)'=='Release' or '$(Cfg_2)'!=''">
+    <Cfg_2>true</Cfg_2>
+    <Base>true</Base>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Base)'!=''">
+    <DCC_ExeOutput>./$(Platform)/$(Config)</DCC_ExeOutput>
+    <DCC_DcuOutput>./dcu/$(Platform)/$(Config)</DCC_DcuOutput>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Cfg_3)'!=''">
+    <DCC_ExeOutput>./fast</DCC_ExeOutput>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Cfg_1)'!='' and '$(Platform)'=='Win64'">
+    <DCC_ExeOutput>./bin64dbg</DCC_ExeOutput>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Cfg_2)'!=''">
+    <DCC_ExeOutput>./rel</DCC_ExeOutput>
+  </PropertyGroup>
+</Project>
+"""
+
+
+def test_extract_output_dirs_evaluates_conditions(tmp_path):
+    # Substring matching used to pick DebugFast for Debug and Win64
+    # groups for Win32 builds.
+    path = tmp_path / "App.dproj"
+    path.write_text(DPROJ_CFG, encoding="utf-8")
+    srv = make_server(tmp_path)
+    assert srv.extract_output_dirs(path, "Win32", "Debug") == (
+        "./$(Platform)/$(Config)", "./dcu/$(Platform)/$(Config)")
+    assert srv.extract_output_dirs(path, "Win64", "Debug")[0] == "./bin64dbg"
+    assert srv.extract_output_dirs(path, "Win32", "Release")[0] == "./rel"
+    assert srv.extract_output_dirs(path, "Win32", "DebugFast")[0] == "./fast"
+
+
+def test_msbuild_condition_subset():
+    from delphi_mcp_server.server import _msbuild_condition as cond
+    props = {"Config": "Debug", "Platform": "Win32"}
+    assert cond("", props)
+    assert cond("'$(Config)'=='debug'", props)
+    assert not cond("'$(Config)'=='DebugFast'", props)
+    assert cond("('$(Config)'=='Release' or '$(Platform)'=='Win32') and '$(X)'==''", props)
+    assert not cond("Exists('foo')", props)
+
+
+def test_default_log_file_not_in_cwd():
+    # The server may be started in any folder; the log must not land there.
+    srv = DelphiMCPServer()
+    assert srv.log_file.parent.name == "delphi-mcp"
+    assert srv.log_file.parent != Path.cwd()

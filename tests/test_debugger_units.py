@@ -6,12 +6,19 @@ The map fixture is modeled on a real dcc32 10.4 detailed map
 
 from __future__ import annotations
 
+import ctypes
 from pathlib import Path
 
 import pytest
 
 from delphi_mcp_server.debugger import (
+    CONTEXT64,
+    DebuggerError,
     DelphiMap,
+    Win32Debugger,
+    _addr_arg,
+    _check_writable,
+    _default_continue_timeout,
     EvalError,
     _EvalContext,
     evaluate_expression,
@@ -188,3 +195,109 @@ def test_eval_errors():
         eval_stub("1+")
     with pytest.raises(EvalError):
         eval_stub("eax ebx")
+
+
+# Real 10.3 maps have no public for the program main block in .itext.
+MAP_NO_MAIN_PUBLIC = MAP_TEXT.replace(" 0002:000000E8       DbgTarget.DbgTarget\n", "")
+
+
+def test_nearest_public_main_block(tmp_path: Path):
+    path = tmp_path / "DbgTarget.map"
+    path.write_text(MAP_NO_MAIN_PUBLIC)
+    m = DelphiMap.parse(path)
+    base = 0x400000
+    # Main block must not borrow the closest .text public (Finalization).
+    assert m.nearest_public(0x40B000 + 0x110, base, base) == "DbgTarget.<main>"
+    assert m.module_at(0x40B000 + 0x110) == "DbgTarget"
+    # A unit's own public still wins inside its range.
+    assert m.nearest_public(0x401000 + 0x8EAC + 4, base, base) == "DbgTarget.Finalization"
+
+
+def test_lookup_line_bisect_matches_entries(parsed_map: DelphiMap):
+    hit = parsed_map.lookup_line(0x40B000 + 0x109, 0x400000, 0x400000)
+    assert hit is not None and hit[1] == 12, hit
+
+
+def test_addr_arg_accepts_hex_strings():
+    # Tool outputs print addresses as hex strings; inputs must accept them.
+    assert _addr_arg(None) is None
+    assert _addr_arg(0x401000) == 0x401000
+    assert _addr_arg("0x1c46ab0") == 0x1C46AB0
+    assert _addr_arg("4198400") == 4198400
+    with pytest.raises(DebuggerError):
+        _addr_arg("main+4")
+
+
+def test_context64_layout():
+    # Offsets from winnt.h; SegGs was missing before.
+    assert CONTEXT64.SegGs.offset == 0x40
+    assert CONTEXT64.SegSs.offset == 0x42
+    assert CONTEXT64.EFlags.offset == 0x44
+    assert CONTEXT64.Rip.offset == 0xF8
+    assert ctypes.sizeof(CONTEXT64) == 1232
+
+
+def test_readonly_guard(monkeypatch):
+    monkeypatch.delenv("DELPHI_MCP_READONLY", raising=False)
+    _check_writable("debug_write_memory")  # enabled by default
+    monkeypatch.setenv("DELPHI_MCP_READONLY", "1")
+    with pytest.raises(DebuggerError, match="DELPHI_MCP_READONLY"):
+        _check_writable("debug_write_memory")
+
+
+def test_continue_timeout_default(monkeypatch):
+    monkeypatch.delenv("DELPHI_CONTINUE_TIMEOUT", raising=False)
+    assert _default_continue_timeout() == 30.0
+    monkeypatch.setenv("DELPHI_CONTINUE_TIMEOUT", "5")
+    assert _default_continue_timeout() == 5.0
+    monkeypatch.setenv("DELPHI_CONTINUE_TIMEOUT", "bogus")
+    assert _default_continue_timeout() == 30.0
+
+
+def _fake_x64_engine(tmp_path: Path, regs: dict, mem: dict, code: bytes):
+    eng = Win32Debugger(project_dir_resolver=lambda: tmp_path)
+    eng.target32 = False
+    eng.current_tid = 1
+    eng._require_session = lambda: None
+    eng.registers = lambda tid=None: regs
+    eng._annotate = lambda addr: {"address": hex(addr)}
+    eng._find_main_module = lambda: None
+
+    def read_int(addr, size):
+        if addr not in mem:
+            raise DebuggerError("unmapped")
+        return mem[addr]
+
+    eng.read_int = read_int
+    eng.read_memory_bytes = lambda addr, size: code[:size]
+    return eng
+
+
+def test_win64_stack_uses_full_rbp(tmp_path: Path):
+    # Frame pointers above 4 GB: the old 'ebp' alias truncated them.
+    rbp = 0x1_0000_1000
+    regs = {"rip": 0x140001010, "rsp": 0x1_0000_0F00, "rbp": rbp}
+    mem = {rbp: rbp + 0x100, rbp + 8: 0x140002020,
+           rbp + 0x100: 0, rbp + 0x108: 0x140003030}
+    eng = _fake_x64_engine(tmp_path, regs, mem, b"\x90\x90\x90\x90")
+    frames = [f["address"] for f in eng.stack_frames()["frames"]]
+    assert frames[:3] == ["0x140001010", "0x140002020", "0x140003030"], frames
+
+
+def test_win64_stack_at_proc_entry(tmp_path: Path):
+    # Stopped on 'push rbp': the return address is at [rsp].
+    rsp = 0x1_0000_0F00
+    regs = {"rip": 0x140001000, "rsp": rsp, "rbp": 0}
+    mem = {rsp: 0x140002222}
+    eng = _fake_x64_engine(tmp_path, regs, mem, b"\x55\x48\x8b\xec")
+    frames = [f["address"] for f in eng.stack_frames()["frames"]]
+    assert frames[:2] == ["0x140001000", "0x140002222"], frames
+
+
+def test_x64_register_dict_segments(tmp_path: Path):
+    eng = Win32Debugger(project_dir_resolver=lambda: tmp_path)
+    eng.target32 = False
+    ctx = CONTEXT64()
+    ctx.SegGs, ctx.SegSs, ctx.SegFs = 0x2B, 0x2D, 0x53
+    regs = eng._ctx_register_dict(ctx)
+    assert (regs["gs"], regs["ss"], regs["fs"]) == (0x2B, 0x2D, 0x53)

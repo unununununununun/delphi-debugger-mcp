@@ -36,12 +36,32 @@ type
     procedure ZZMethod(AZZParam: Integer; AZZStr: string);
   end;
 
+  TZZLogProc = procedure(const S: string) of object;
+  TZZStopFunc = function: Boolean of object;
+
+  TZZEvClass = class
+    FZZConn: Pointer;
+    FZZLog: TZZLogProc;
+    FZZStop: TZZStopFunc;
+    FZZFlag: Boolean;
+    FZZFlag2: Boolean;
+    FZZId: Int64;
+    procedure ZZEvMethod;
+    property ZZFlagProp: Boolean read FZZFlag;
+  end;
+
 var
   ZZGlobalInt: Integer;
   ZZGlobalStr: string;
   ZZGlobalObj: TZZClass;
   ZZGlobalRec: TZZRec;
   ZZGlobalEnum: TZZMode;
+  QQGlobalEv: TZZEvClass;
+
+procedure TZZEvClass.ZZEvMethod;
+begin
+  FZZFlag := not FZZFlag2;
+end;
 
 procedure TZZClass.ZZMethod(AZZParam: Integer; AZZStr: string);
 var
@@ -84,6 +104,8 @@ begin
   ZZGlobalObj.ZZMethod(ZZGlobalInt, ZZGlobalStr);
   ZZGlobalRec.ZZRecInt := 7;
   QQProc5(1, 2, 3, 4, 5);
+  QQGlobalEv := TZZEvClass.Create;
+  QQGlobalEv.ZZEvMethod;
   ZZGlobalInt := Sum3(1, 2, 3, 4, 5);
 end.
 """
@@ -448,3 +470,23 @@ def test_x64_symbols_and_call(tmp_path):
             eng.detach()
         except Exception:
             pass
+
+
+def test_class_offsets_after_method_pointers(tds):
+    # Method pointers are 8 bytes on Win32 and Boolean is 1 byte; the old
+    # parser read the previous member's offset and treated every field
+    # as pointer-sized. Offsets are relative to the first field (VMT
+    # slot excluded); methods and properties are not fields.
+    tcls = tds.types_by_name.get("TZZEvClass")
+    assert tcls is not None
+    members = {m.name: m for m in tcls.members}
+    assert "ZZEvMethod" not in members
+    assert "ZZFlagProp" not in members
+    offs = {n: members[n].offset for n in
+            ("FZZConn", "FZZLog", "FZZStop", "FZZFlag", "FZZFlag2", "FZZId")}
+    assert offs == {"FZZConn": 0, "FZZLog": 4, "FZZStop": 12,
+                    "FZZFlag": 20, "FZZFlag2": 21, "FZZId": 28}, offs
+    sizes = dict(zip((m.name for m in tcls.members), tds.member_sizes(tcls)))
+    assert sizes["FZZFlag"] == 1
+    assert sizes["FZZId"] == 8
+    assert sizes["FZZConn"] == 4

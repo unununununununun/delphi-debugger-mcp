@@ -54,7 +54,7 @@ Examples:
     parser.add_argument(
         "--log-file",
         type=Path,
-        help="Path to log file (default: current directory/last_build.log)",
+        help="Path to log file (default: <temp>/delphi-mcp/last_build.log)",
     )
     parser.add_argument(
         "--project-dir",

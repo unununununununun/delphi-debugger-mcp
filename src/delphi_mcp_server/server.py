@@ -12,6 +12,7 @@ if not os.environ.get("SystemRoot"):
 import asyncio
 import locale
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -116,23 +117,45 @@ def parse_build_output(output: str) -> list[Diagnostic]:
     return diagnostics
 
 
+def _cyrillic_score(text: str) -> int:
+    """Cyrillic letters minus box-drawing/control characters."""
+    good = sum(1 for c in text if "\u0410" <= c <= "\u044f" or c in "\u0401\u0451")
+    bad = sum(
+        1 for c in text
+        if "\u2500" <= c <= "\u259f" or (ord(c) < 32 and c not in "\r\n\t")
+    )
+    return good - bad
+
+
 def decode_output(data: bytes) -> str:
     """Decode subprocess output, tolerating the legacy Windows code pages.
 
     Delphi/MSBuild console output on a Russian Windows uses the OEM/ANSI
-    code page (cp866/cp1251), not UTF-8, so a strict UTF-8 decode would
-    mangle paths and messages. Try UTF-8 first, then the locale-preferred
-    encoding, then the two legacy code pages.
+    code page (cp866/cp1251), not UTF-8. UTF-8 is tried first. Otherwise
+    the locale encoding is not trusted blindly: a single-byte locale such
+    as cp1252 (English Windows, Wine) never fails to decode and turned
+    Russian messages into mojibake. The candidate yielding the most
+    Cyrillic text wins; ties keep the locale encoding.
     """
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
     encodings: list[str] = []
-    for enc in ("utf-8-sig", locale.getpreferredencoding(False), "cp1251", "cp866"):
+    for enc in (locale.getpreferredencoding(False), "cp1251", "cp866"):
         if enc and enc.lower() not in {e.lower() for e in encodings}:
             encodings.append(enc)
+    best: tuple[int, str] | None = None
     for enc in encodings:
         try:
-            return data.decode(enc)
+            text = data.decode(enc)
         except (UnicodeDecodeError, LookupError):
             continue
+        score = _cyrillic_score(text)
+        if best is None or score > best[0]:
+            best = (score, text)
+    if best is not None:
+        return best[1]
     return data.decode("utf-8", errors="ignore")
 
 
@@ -140,6 +163,85 @@ def normalize_platform(platform: str | None) -> str:
     """Normalize a platform name to ``Win32`` or ``Win64`` (default Win32)."""
     return "Win64" if (platform or "").strip().lower() == "win64" else "Win32"
 
+
+
+_MSB_TOKEN = re.compile(r"\s*(\(|\)|==|!=|'[^']*'|[A-Za-z]+)")
+
+
+def _msbuild_condition(cond: str, props: dict[str, str]) -> bool:
+    """Evaluate the MSBuild condition subset used in .dproj files:
+    quoted strings with $(Prop) references, ==, !=, and, or, parentheses.
+    Unknown syntax evaluates to False (the group is skipped)."""
+    cond = cond.strip()
+    if not cond:
+        return True
+
+    def expand(text: str) -> str:
+        return re.sub(r"\$\((\w+)\)", lambda m: props.get(m.group(1), ""), text)
+
+    tokens: list[str] = []
+    pos = 0
+    while pos < len(cond):
+        m = _MSB_TOKEN.match(cond, pos)
+        if not m:
+            if cond[pos:].strip() == "":
+                break
+            return False
+        tokens.append(m.group(1))
+        pos = m.end()
+    i = 0
+
+    def peek() -> str | None:
+        return tokens[i] if i < len(tokens) else None
+
+    def take() -> str:
+        nonlocal i
+        i += 1
+        return tokens[i - 1]
+
+    def primary() -> bool:
+        tok = take()
+        if tok == "(":
+            val = or_expr()
+            if take() != ")":
+                raise ValueError("missing )")
+            return val
+        if not tok.startswith("'"):
+            raise ValueError(tok)
+        left = expand(tok[1:-1])
+        op = peek()
+        if op in ("==", "!="):
+            take()
+            right_tok = take()
+            if not right_tok.startswith("'"):
+                raise ValueError(right_tok)
+            right = expand(right_tok[1:-1])
+            # MSBuild string comparison is case-insensitive.
+            eq = left.lower() == right.lower()
+            return eq if op == "==" else not eq
+        return left.lower() == "true"
+
+    def and_expr() -> bool:
+        val = primary()
+        while peek() is not None and peek().lower() == "and":
+            take()
+            rhs = primary()
+            val = val and rhs
+        return val
+
+    def or_expr() -> bool:
+        val = and_expr()
+        while peek() is not None and peek().lower() == "or":
+            take()
+            rhs = and_expr()
+            val = val or rhs
+        return val
+
+    try:
+        result = or_expr()
+        return result if i == len(tokens) else False
+    except (ValueError, IndexError):
+        return False
 
 class DelphiMCPServer:
     """Delphi MCP Server for compiling Delphi/Object Pascal projects."""
@@ -161,7 +263,7 @@ class DelphiMCPServer:
 
         Args:
             delphi_path: Path to Delphi installation (overrides DELPHI_PATH env var)
-            log_file: Path to log file (default: current directory/last_build.log)
+            log_file: Path to log file (default: <temp>/delphi-mcp/last_build.log)
             debug: Enable debug logging
             project_dir: Default project folder used for auto-discovery.
                 Overrides DELPHI_PROJECT_DIR env var; defaults to the
@@ -192,7 +294,10 @@ class DelphiMCPServer:
         # Dedicated logger with a file handler. logging.basicConfig is a
         # no-op when the root logger is already configured (e.g. by the
         # MCP framework), which silently dropped the build log before.
-        self.log_file = log_file or Path.cwd() / "last_build.log"
+        # Default outside the CWD: an MCP client may start the server in
+        # any folder (often the user's project root or System32).
+        self.log_file = log_file or Path(tempfile.gettempdir()) / "delphi-mcp" / "last_build.log"
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
         self.logger = logging.getLogger("delphi_mcp_server")
         self.logger.setLevel(logging.DEBUG if debug else logging.INFO)
         self.logger.propagate = False
@@ -408,45 +513,68 @@ class DelphiMCPServer:
         return candidates[0]
 
     async def run_subprocess(
-        self, cmd: list[str], cwd: Path | None = None
+        self, cmd: list[str], cwd: Path | None = None,
+        timeout_s: float | None = None,
     ) -> tuple[int, str]:
-        """Run subprocess and return exit code and output."""
+        """Run subprocess and return exit code and output.
+
+        A hung compiler/MSBuild (license dialog, file lock) used to block
+        the tool call forever; the process is killed after timeout_s
+        (default DELPHI_BUILD_TIMEOUT or 1800 s).
+        """
+        if timeout_s is None:
+            timeout_s = float(os.environ.get("DELPHI_BUILD_TIMEOUT", "1800"))
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             cwd=str(cwd) if cwd is not None else None,
         )
-        stdout_bytes, _ = await proc.communicate()
+        try:
+            stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout_s)
+        except asyncio.TimeoutError:
+            proc.kill()
+            stdout_bytes, _ = await proc.communicate()
+            output = decode_output(stdout_bytes or b"")
+            return 124, output + f"\nERROR: build timed out after {timeout_s:.0f} s"
         output = decode_output(stdout_bytes)
         return proc.returncode, output
 
     def extract_output_dirs(self, dproj_path: Path, platform: str, config: str) -> tuple[str | None, str | None]:
-        """Parse .dproj and return (exe_output, dcu_output) for given platform and config."""
+        """Parse .dproj and return (exe_output, dcu_output) for given platform and config.
+
+        PropertyGroups are evaluated in document order like MSBuild does,
+        so the Base/Cfg_1/Cfg_1_Win32 indirection of IDE projects resolves
+        correctly. Substring matching on Condition picked the wrong group
+        (e.g. 'Debug' inside 'DebugFast', or any group naming Win32).
+        """
         tree = ET.parse(dproj_path)
         root = tree.getroot()
         ns = {'msb': 'http://schemas.microsoft.com/developer/msbuild/2003'}
-        exe_output = None
-        dcu_output = None
-        # Search PropertyGroup with matching conditions
-        for pg in root.findall('msb:PropertyGroup', ns):
-            cond = pg.attrib.get('Condition', '')
-            if platform.lower() in cond.lower() and config.lower() in cond.lower():
-                eo = pg.find('msb:DCC_ExeOutput', ns)
-                du = pg.find('msb:DCC_DcuOutput', ns)
-                if eo is not None and eo.text:
-                    exe_output = eo.text
-                if du is not None and du.text:
-                    dcu_output = du.text
-        # Fallback: search without platform/config conditions
-        if not exe_output or not dcu_output:
-            for pg in root.findall('msb:PropertyGroup', ns):
-                eo = pg.find('msb:DCC_ExeOutput', ns)
-                du = pg.find('msb:DCC_DcuOutput', ns)
-                if not exe_output and eo is not None and eo.text:
-                    exe_output = eo.text
-                if not dcu_output and du is not None and du.text:
-                    dcu_output = du.text
+        groups = root.findall('msb:PropertyGroup', ns)
+        props: dict[str, str] = {"Config": config, "Platform": platform}
+        # IDE projects set <Base>true</Base> inside the Cfg_N groups that
+        # follow the Base_* declarations, so one ordered pass misses them;
+        # repeat until the flags settle (later groups still override).
+        for _ in range(5):
+            before = dict(props)
+            for pg in groups:
+                if not _msbuild_condition(pg.attrib.get('Condition', ''), props):
+                    continue
+                for child in pg:
+                    if not isinstance(child.tag, str):
+                        continue  # XML comments
+                    name = child.tag.split('}')[-1]
+                    if not _msbuild_condition(child.attrib.get('Condition', ''), props):
+                        continue
+                    # Raw text for output paths (callers expand
+                    # $(Platform)/$(Config)); flags only need to be non-empty.
+                    props[name] = (child.text or "").strip()
+            props["Config"], props["Platform"] = config, platform
+            if props == before:
+                break
+        exe_output = props.get("DCC_ExeOutput") or None
+        dcu_output = props.get("DCC_DcuOutput") or None
         return exe_output, dcu_output
 
     def _make_compile_command(
@@ -478,6 +606,9 @@ class DelphiMCPServer:
                 # 1 = segments only, 2 = +publics, 3 = +line numbers.
                 "/p:DCC_MapFile=3",
             ]
+            if config.lower() == "debug":
+                # Variable names need the .tds next to the exe.
+                cmd.append("/p:DCC_DebugInfoInTds=true")
             return cmd, None
 
         if proj_path.suffix.lower() != ".dpr":
@@ -499,7 +630,13 @@ class DelphiMCPServer:
         # file at all, -GD is required as well.
         cmd.append("-GD")
         cmd.append("-M")
-        cmd.append("-DRELEASE" if config.lower() == "release" else "-DDEBUG")
+        if config.lower() == "release":
+            cmd.append("-DRELEASE")
+        else:
+            # Debug build usable by the debugger tools: .tds for variable
+            # names (-VT), debug info, no optimization (locals stay on the
+            # stack instead of registers) and stack frames for debug_stack.
+            cmd += ["-DDEBUG", "-VT", "-$D+", "-$L+", "-$O-", "-$W+"]
         return cmd, None
 
     async def _compile_project(
@@ -605,4 +742,8 @@ class DelphiMCPServer:
 
     def run_http(self, host: str = "localhost", port: int = 8080) -> None:
         """Run server with HTTP transport."""
-        self.mcp.run(transport="http", host=host, port=port)
+        # FastMCP 1.x run() accepts only stdio/sse/streamable-http and no
+        # host/port arguments; those live in settings.
+        self.mcp.settings.host = host
+        self.mcp.settings.port = port
+        self.mcp.run(transport="streamable-http")

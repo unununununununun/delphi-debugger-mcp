@@ -27,6 +27,7 @@ names are resolved too: globals by name and procedure locals/params
 from __future__ import annotations
 
 import asyncio
+import bisect
 import ctypes
 import ctypes.wintypes as wt
 import json
@@ -34,6 +35,7 @@ import os
 import queue
 import re
 import struct
+import subprocess
 import threading
 import time
 from collections import deque
@@ -270,6 +272,8 @@ class CONTEXT64(ctypes.Structure):
         ("P4Home", ctypes.c_ulonglong), ("P5Home", ctypes.c_ulonglong), ("P6Home", ctypes.c_ulonglong),
         ("ContextFlags", wt.DWORD), ("MxCsr", wt.DWORD),
         ("SegCs", wt.WORD), ("SegDs", wt.WORD), ("SegEs", wt.WORD),
+        # SegGs was missing: the field named SegSs sat at GS's offset
+        # (EFlags stayed correct only thanks to DWORD alignment).
         ("SegFs", wt.WORD), ("SegGs", wt.WORD), ("SegSs", wt.WORD),
         ("EFlags", wt.DWORD),
         ("Dr0", ctypes.c_ulonglong), ("Dr1", ctypes.c_ulonglong), ("Dr2", ctypes.c_ulonglong),
@@ -281,7 +285,9 @@ class CONTEXT64(ctypes.Structure):
         ("R11", ctypes.c_ulonglong), ("R12", ctypes.c_ulonglong), ("R13", ctypes.c_ulonglong),
         ("R14", ctypes.c_ulonglong), ("R15", ctypes.c_ulonglong),
         ("Rip", ctypes.c_ulonglong),
-        ("FltSave", ctypes.c_ubyte * 512),  # FXSAVE area (512 bytes)
+        # XMM_SAVE_AREA32 is 512 bytes; M128A * 26 (416) made the struct
+        # 1136 bytes instead of 1232 and shifted every field after it.
+        ("FltSave", ctypes.c_ubyte * 512),
         ("VectorRegister", M128A * 26),
         ("VectorControl", ctypes.c_ulonglong),
         ("DebugControl", ctypes.c_ulonglong),
@@ -472,6 +478,9 @@ def parse_pe_info(path: Path) -> tuple[int, int, int, int]:
 
 _SEGMENT_RE = re.compile(r"^\s*(\d+):([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)H\s+(\S+)")
 _PUBLIC_RE = re.compile(r"^\s*(\d+):([0-9A-Fa-f]+)\s{2,}(\S+)\s*$")
+_DETAILED_RE = re.compile(
+    r"^\s*(\d+):([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)\s+C=\S+\s+S=\S+\s+G=\S+\s+M=(\S+)"
+)
 _LINEHDR_RE = re.compile(r"Line numbers for\s+\S+\(([^)]+)\)\s+segment\s+(\S+)")
 _LINEPAIR_RE = re.compile(r"(\d+)\s+(\d+):([0-9A-Fa-f]+)")
 
@@ -507,6 +516,18 @@ class DelphiMap:
         # segment index -> sorted [(preferred VA, file basename, line)]
         self._seg_lines: dict[int, list[tuple[int, str, int]]] = {}
         self.entry_point_pref: int | None = None
+        # segment index -> sorted [(start offset, end offset, module name)] from 'Detailed map of segments'
+        self.module_ranges: dict[int, list[tuple[int, int, str]]] = {}
+        # (segment index, offset) -> module named in the 'Line numbers for MODULE(file)' header
+        self._line_module: dict[tuple[int, int], str] = {}
+        # Every public in map order. ``publics`` is keyed by name, so
+        # overloaded routines collapse to one entry there; address
+        # lookups need all of them.
+        self.public_list: list[tuple[int, int, str]] = []
+        # segment index -> sorted preferred VAs of _seg_lines (bisect keys)
+        self._seg_line_keys: dict[int, list[int]] = {}
+        # segment index -> (sorted VAs, names) of public_list (bisect keys)
+        self._seg_publics: dict[int, tuple[list[int], list[str]]] = {}
 
     @classmethod
     def parse(cls, path: Path) -> "DelphiMap":
@@ -519,6 +540,7 @@ class DelphiMap:
         section: str | None = None
         current_file: str | None = None
         lines_seen = False
+        current_module = ""
         for line in text.splitlines():
             stripped = line.strip()
             if stripped.startswith("Start") and "Length" in stripped:
@@ -538,11 +560,19 @@ class DelphiMap:
             if hdr:
                 section = "lines"
                 current_file = Path(hdr.group(1)).name.lower()
+                current_module = line.split("Line numbers for", 1)[1].strip().split("(", 1)[0]
                 lines_seen = False
                 continue
             if stripped.startswith("Bound resource files"):
                 section = None
                 current_file = None
+                continue
+            if section == "detailed":
+                dm = _DETAILED_RE.match(line)
+                if dm:
+                    o = int(dm.group(2), 16)
+                    m.module_ranges.setdefault(int(dm.group(1)), []).append(
+                        (o, o + int(dm.group(3), 16), dm.group(4)))
                 continue
             if section == "segments":
                 sm = _SEGMENT_RE.match(line)
@@ -563,6 +593,7 @@ class DelphiMap:
                     name = pm.group(3)
                     if not name.endswith("..."):
                         m.publics[name.lower()] = (seg, off, name)
+                        m.public_list.append((seg, off, name))
                 continue
             if section == "lines":
                 if not stripped:
@@ -579,6 +610,7 @@ class DelphiMap:
                     lno = int(lm.group(1))
                     seg = int(lm.group(2))
                     off = int(lm.group(3), 16)
+                    m._line_module[(seg, off)] = current_module
                     m.lines_by_file.setdefault(current_file, []).append(
                         (lno, seg, off)
                     )
@@ -598,7 +630,20 @@ class DelphiMap:
                 m._seg_lines.setdefault(seg, []).append(
                     (segm.pref_addr + off, fname, lno)
                 )
-        for lst in m._seg_lines.values():
+        for seg_idx, lst in m._seg_lines.items():
+            lst.sort()
+            # Address -> line runs on every single step; a linear scan
+            # over ~100k entries made step_line slow on large projects.
+            m._seg_line_keys[seg_idx] = [e[0] for e in lst]
+        by_seg: dict[int, list[tuple[int, str]]] = {}
+        for seg, off, name in m.public_list:
+            segm = m.segments.get(seg)
+            if segm is not None:
+                by_seg.setdefault(seg, []).append((segm.pref_addr + off, name))
+        for seg_idx, items in by_seg.items():
+            items.sort()
+            m._seg_publics[seg_idx] = ([v for v, _ in items], [n for _, n in items])
+        for lst in m.module_ranges.values():
             lst.sort()
         return m
 
@@ -650,31 +695,82 @@ class DelphiMap:
                 entries = self._seg_lines.get(seg_idx)
                 if not entries:
                     return None
-                best: tuple[int, str, int] | None = None
-                for va, fname, lno in entries:
-                    if va <= pref:
-                        best = (va, fname, lno)
-                    else:
-                        break
+                keys = self._seg_line_keys.get(seg_idx)
+                if keys is None:
+                    keys = self._seg_line_keys[seg_idx] = [e[0] for e in entries]
+                pos = bisect.bisect_right(keys, pref) - 1
+                best: tuple[int, str, int] | None = entries[pos] if pos >= 0 else None
                 if best is not None:
+                    # Reject a line entry that belongs to an earlier unit than
+                    # the one that owns this address (e.g. RTL code without
+                    # line info was reported as the previous unit's last line).
+                    rel = pref - segm.pref_addr
+                    for lo, hi, owner in self.module_ranges.get(seg_idx, ()):
+                        if lo <= rel < hi:
+                            lmod = self._line_module.get(
+                                (seg_idx, best[0] - segm.pref_addr))
+                            if lmod and lmod.lower() != owner.lower():
+                                return None
+                            break
                     return best[1], best[2]
                 return None
         return None
 
+    def _segment_of(self, pref: int) -> tuple[int, MapSegment] | None:
+        for seg_idx, segm in self.segments.items():
+            if segm.pref_addr <= pref < segm.pref_addr + max(segm.size, 1):
+                return seg_idx, segm
+        return None
+
+    def module_at(self, pref: int) -> str | None:
+        """Unit that owns a preferred VA ('Detailed map of segments')."""
+        found = self._segment_of(pref)
+        if found is None:
+            return None
+        seg_idx, segm = found
+        rel = pref - segm.pref_addr
+        for lo, hi, name in self.module_ranges.get(seg_idx, ()):
+            if lo <= rel < hi:
+                return name
+        return None
+
+    def _public_at_or_below(self, pref: int) -> tuple[int, str] | None:
+        found = self._segment_of(pref)
+        if found is None:
+            return None
+        keys, names = self._seg_publics.get(found[0], ([], []))
+        pos = bisect.bisect_right(keys, pref) - 1
+        return (keys[pos], names[pos]) if pos >= 0 else None
+
+    def nearest_public_pref(self, pref: int) -> int | None:
+        """Preferred VA of the closest public at or below pref (same segment)."""
+        hit = self._public_at_or_below(pref)
+        return hit[0] if hit else None
+
     def nearest_public(
         self, addr: int, module_base: int, image_base_pref: int
     ) -> str | None:
-        best_name: str | None = None
-        best_va = -1
-        for seg, off, orig in self.publics.values():
-            rva = self.runtime_addr(seg, off, module_base, image_base_pref)
-            if rva is not None and rva <= addr and rva > best_va:
-                # Prefer code-segment publics for frame annotation.
-                segm = self.segments.get(seg)
-                if segm is not None and segm.name.startswith(".text"):
-                    best_va = rva
-                    best_name = orig
-        return best_name
+        """Symbol label for an address.
+
+        Only publics of the same segment and the same unit count: the
+        program main block (.itext) has no public of its own, and the
+        previous rule (closest .text public anywhere below) labelled it
+        '<Program>.Finalization'.
+        """
+        pref = addr - module_base + image_base_pref
+        hit = self._public_at_or_below(pref)
+        owner = self.module_at(pref)
+        if owner is None:
+            return hit[1] if hit else None
+        if hit is not None and hit[1].lower().startswith(owner.lower() + "."):
+            return hit[1]
+        found = self._segment_of(pref)
+        if found is not None and found[1].name.startswith(".itext"):
+            ep = self.entry_point_pref
+            if ep is not None and self.module_at(ep) == owner:
+                return f"{owner}.<main>"
+            return f"{owner}.<initialization>"
+        return owner
 
 
 # ---------------------------------------------------------------------------
@@ -1313,7 +1409,8 @@ class Win32Debugger:
             "rsi": ctx.Rsi, "rdi": ctx.Rdi, "rbp": ctx.Rbp, "rsp": ctx.Rsp,
             "rip": ctx.Rip, "eflags": ctx.EFlags,
             "cs": ctx.SegCs, "ds": ctx.SegDs, "es": ctx.SegEs,
-            "fs": ctx.SegFs, "gs": ctx.SegSs,
+            # gs used to be read from SegSs (see CONTEXT64) and ss was missing.
+            "fs": ctx.SegFs, "gs": ctx.SegGs, "ss": ctx.SegSs,
             "dr0": ctx.Dr0, "dr1": ctx.Dr1, "dr2": ctx.Dr2, "dr3": ctx.Dr3,
             "dr6": ctx.Dr6, "dr7": ctx.Dr7,
         }
@@ -1563,6 +1660,13 @@ class Win32Debugger:
                 best[1] is None or proc.offset > best[1].offset
             ):
                 best = (stream, proc)
+        if best[1] is not None:
+            # TDS has no record for some procedures (e.g. generics); if a map
+            # public starts after the chosen proc, ip is not inside it.
+            segm = self.map.segments[segnum]
+            pub = self.map.nearest_public_pref(pref)
+            if pub is not None and pub > segm.pref_addr + best[1].offset:
+                return None, None
         return best
 
     # CV register codes (x86): code -> (base register, mask, shift)
@@ -1613,17 +1717,25 @@ class Win32Debugger:
         except DebuggerError:
             return None
 
-    def step_line(self, max_steps: int = 20000, timeout_s: float = 60.0) -> dict[str, Any]:
-        """Single-step until the source line changes (IDE-style F8).
+    def step_line(
+        self, max_steps: int = 20000, timeout_s: float = 60.0, into: bool = False
+    ) -> dict[str, Any]:
+        """Step until the source line changes.
+
+        Default is IDE F8: every CALL (project code included) runs to its
+        return address. into=True is F7-like: enters procedures that have
+        line info and only runs over calls without it.
 
         Returns the first stop whose mapped file:line differs from
         the starting line. Breakpoints, hardware hits and exceptions
-        encountered along the way stop the walk immediately. Lines
-        without map entries are passed through.
+        encountered along the way stop the walk immediately. Calls into
+        code without line info (RTL, DLLs) are run to their return
+        address instead of being single-stepped.
         """
         self._require_session()
         if self.current_tid is None:
             raise DebuggerError("No stopped thread to step from")
+        self._require_stopped()
         start = self.last_stop or {}
         start_key = (start.get("file"), start.get("line"))
         if start.get("line") is None:
@@ -1632,15 +1744,101 @@ class Win32Debugger:
         deadline = time.monotonic() + timeout_s
         stop: dict[str, Any] = {}
         for _ in range(max_steps):
+            call_site = self._call_at_ip()
+            if call_site is not None and not into:
+                # F8: stepping into a project callee would stop on its
+                # first line; run the whole call to its return address.
+                stop = self._run_to_return(call_site[0], call_site[1], deadline)
+                if stop.get("reason") != "step_into":
+                    return stop
+                key = (stop.get("file"), stop.get("line"))
+                if stop.get("line") is not None and key != start_key:
+                    return stop
+                if time.monotonic() > deadline:
+                    return stop
+                continue
             stop = self.continue_run("step_into", 30.0)
             if stop.get("reason") != "step_into":
                 return stop
+            if call_site is not None and stop.get("line") is None:
+                # Landed in a callee without line info. Single-stepping
+                # it costs one debug event per instruction (seconds per
+                # RTL call such as FileExists); run to the return
+                # address with a temporary breakpoint instead.
+                stop = self._run_to_return(call_site[0], call_site[1], deadline)
+                if stop.get("reason") != "step_into":
+                    return stop
             key = (stop.get("file"), stop.get("line"))
             if stop.get("line") is not None and key != start_key:
                 return stop
             if time.monotonic() > deadline:
                 return stop
         return stop
+
+    def _call_at_ip(self) -> tuple[int, int] | None:
+        """(return address, stack pointer) when the current instruction
+        is a CALL, else None."""
+        tid = self.current_tid
+        if tid is None:
+            return None
+        try:
+            regs = self.registers(tid)
+        except DebuggerError:
+            return None
+        ip = regs["eip" if self.target32 else "rip"]
+        decoded = self._disasm_one(ip)
+        if decoded is None or decoded[0] != "call":
+            return None
+        return ip + decoded[1], regs["esp" if self.target32 else "rsp"]
+
+    def _run_to_return(
+        self, ret_addr: int, sp_at_call: int, deadline: float
+    ) -> dict[str, Any]:
+        """Continue until the thread is back at ret_addr in the calling
+        frame; returns a step_into-shaped stop, or the stop that ended
+        the run early (breakpoint, exception, exit, timeout)."""
+        tid = self.current_tid
+        with self._lock:
+            user_bp = ret_addr in self._soft_by_addr
+            temp = None if user_bp else self._insert_temp_soft_breakpoint(
+                ret_addr, f"temp:step_line return 0x{ret_addr:X}"
+            )
+        try:
+            for _ in range(1000):
+                remaining = max(1.0, deadline - time.monotonic())
+                stop = self.continue_run("continue", remaining)
+                hit_ret = (
+                    stop.get("reason") in ("step_completed", "breakpoint")
+                    and stop.get("address") == hex(ret_addr)
+                    and stop.get("tid") == tid
+                )
+                if not hit_ret:
+                    return stop
+                sp = self.registers(tid)["esp" if self.target32 else "rsp"]
+                # A recursive call returning through the same address in
+                # a deeper frame has a lower stack pointer: keep going.
+                if sp >= sp_at_call or user_bp:
+                    # Report a plain step: the temp breakpoint is internal.
+                    stop = {k: v for k, v in stop.items() if k not in (
+                        "breakpoint_id", "breakpoint_kind", "label", "hit_count")}
+                    stop["reason"] = "step_into"
+                    return stop
+                with self._lock:
+                    if ret_addr not in self._soft_by_addr:
+                        temp = self._insert_temp_soft_breakpoint(
+                            ret_addr, f"temp:step_line return 0x{ret_addr:X}"
+                        )
+            return stop
+        finally:
+            with self._lock:
+                # The temp breakpoint is consumed when hit; remove it if
+                # the run stopped somewhere else first.
+                if temp is not None and temp.id in self.breakpoints:
+                    self.breakpoints.pop(temp.id, None)
+                    try:
+                        self._remove_soft_bytes(temp)
+                    except DebuggerError:
+                        pass
 
     def _tds_read_string(self, slot_addr: int, kind: str) -> str | None:
         """Decode a Delphi string at slot_addr (managed: length i32 at
@@ -1854,6 +2052,8 @@ class Win32Debugger:
             if text is not None:
                 value: Any = text
             else:
+                # Read the member's own size: a pointer-sized read of a
+                # Boolean/Byte field showed the neighbouring fields too.
                 try:
                     value = hex(self.read_int(slot, msize))
                 except DebuggerError:
@@ -2295,10 +2495,9 @@ class Win32Debugger:
                 raise DebuggerError("A debug session is already active")
             self.reset_session()
             exe = self._resolve_exe(exe_path, workdir)
-            cmdline_args = args or []
-            cmdline = " ".join(
-                [f'"{exe}"'] + [f'"{a}"' if (" " in a) else a for a in cmdline_args]
-            )
+            # list2cmdline applies the MSVCRT rules (embedded quotes,
+            # trailing backslashes); naive quoting broke such arguments.
+            cmdline = subprocess.list2cmdline([str(exe)] + [str(a) for a in (args or [])])
             cmd_buffer = ctypes.create_unicode_buffer(cmdline)
             startup = STARTUPINFOW()
             startup.cb = ctypes.sizeof(startup)
@@ -2323,7 +2522,16 @@ class Win32Debugger:
             self._load_tds()
             self._log_event("launch", f"Launched {self.exe_path} pid={self.pid}")
             self._startup_phase = True
-            stop = self._run_until_stop("load", timeout_s=30.0)
+            try:
+                stop = self._run_until_stop("load", timeout_s=30.0)
+            except BaseException:
+                # Do not leave a frozen, debugger-owned process behind.
+                handle = self.process_handle
+                if handle:
+                    TerminateProcess(handle, 1)
+                self.reset_session()
+                _close(handle)
+                raise
             return self.status(extra_stop=stop)
 
     def attach(self, pid: int) -> dict[str, Any]:
@@ -2381,6 +2589,11 @@ class Win32Debugger:
 
     def detach(self) -> dict[str, Any]:
         self._wake_blocked_run()
+        # ContinueDebugEvent/DebugActiveProcessStop must come from the
+        # thread that owns the debug session (the engine thread).
+        return self._run_on_engine_thread(self._detach_on_engine)
+
+    def _detach_on_engine(self) -> dict[str, Any]:
         with self._lock:
             if not self._session_alive:
                 return {"state": "no_session"}
@@ -2396,6 +2609,21 @@ class Win32Debugger:
                 self._apply_hw_to_all_threads(clear=True)
             except Exception:
                 pass
+            # A thread stopped mid-step still has TF set; after detach the
+            # single-step trap would be unhandled and kill the process.
+            for tid in list(self.threads):
+                try:
+                    ctx, handle = self._get_context(tid, suspend=False)
+                except DebuggerError:
+                    continue
+                try:
+                    if self._ctx_eflags(ctx) & EFLAGS_TF:
+                        self._ctx_set_eflags_tf(ctx, False)
+                        self._set_context(handle, ctx)
+                except DebuggerError:
+                    pass
+                finally:
+                    self._release_context_thread(handle)
             if self.pending is not None:
                 ContinueDebugEvent(
                     self.pending.pid, self.pending.tid, DBG_CONTINUE
@@ -2411,10 +2639,19 @@ class Win32Debugger:
 
     def terminate(self) -> dict[str, Any]:
         self._wake_blocked_run()
+        return self._run_on_engine_thread(self._terminate_on_engine)
+
+    def _terminate_on_engine(self) -> dict[str, Any]:
         with self._lock:
             if not self._session_alive or self.process_handle is None:
                 return {"state": "no_session"}
             TerminateProcess(self.process_handle, 1)
+            # The process only finishes dying once its pending debug
+            # events are continued; otherwise it lingers (exe locked,
+            # next compile fails) until the server exits.
+            self._continue_pending(DBG_CONTINUE)
+            if not self.exited:
+                self._drain_events(idle_s=1.0, max_s=5.0)
             self._log_event("terminate", "Target terminated")
             handle = self.process_handle
             self.reset_session()
@@ -2862,7 +3099,30 @@ class Win32Debugger:
             return entry
 
         frames.append(frame_entry(0, regs[ip_key]))
-        ebp = regs["ebp"]
+        # Stopped on the first instruction (push ebp) or right after it:
+        # the frame is not set up yet, so the EBP chain starts at the
+        # caller's frame and the immediate caller would be missing.
+        sp = regs["esp" if self.target32 else "rsp"]
+        caller_slot = None
+        try:
+            head = self.read_memory_bytes(regs[ip_key], 4)
+        except DebuggerError:
+            head = b""
+        if head[:1] == b"\x55":
+            caller_slot = sp
+        elif head[:2] in (b"\x8b\xec", b"\x89\xe5") or head[:3] in (
+            b"\x48\x8b\xec", b"\x48\x89\xe5"
+        ):
+            caller_slot = sp + self.ptr_size
+        if caller_slot is not None:
+            try:
+                ret = self.read_int(caller_slot, self.ptr_size)
+                if ret:
+                    frames.append(frame_entry(len(frames), ret))
+            except DebuggerError:
+                pass
+        # Win64 used the 32-bit 'ebp' alias, truncating the frame pointer.
+        ebp = regs["ebp" if self.target32 else "rbp"]
         seen: set[int] = set()
         steps = 0
         while ebp and len(frames) <= max_frames and steps < max_frames:
@@ -2881,7 +3141,7 @@ class Win32Debugger:
             if saved == 0 or saved == ebp:
                 break
             ebp = saved
-        if len(frames) < 2 and not self.target32:
+        if len(frames) < 2 and not self.target32:  # chain gave nothing
             # x64 without frame pointers: heuristic stack scan for return
             # addresses pointing into the main module. Marked honestly.
             heuristic = True
@@ -3194,32 +3454,55 @@ class Win32Debugger:
         }
 
     def continue_run(
-        self, mode: str = "continue", timeout_s: float | None = None
+        self, mode: str = "continue", timeout_s: float | None = None,
+        break_in: bool = True,
     ) -> dict[str, Any]:
+        """Resume the target. On timeout, break_in=True breaks into it
+        (DebugBreakProcess); break_in=False returns reason 'running' and
+        leaves it running (the next continue keeps waiting for events)."""
         if threading.get_ident() != self._engine_tid:
-            return self._run_on_engine_thread(self.continue_run, mode, timeout_s)
+            return self._run_on_engine_thread(
+                self.continue_run, mode, timeout_s, break_in
+            )
         with self._lock:
             self._require_session()
             if self.exited:
                 return self.status()
-            return self._run_until_stop(mode, timeout_s)
+            if mode != "continue":
+                self._require_stopped()
+            return self._run_until_stop(mode, timeout_s, break_in)
+
+    def _require_stopped(self) -> None:
+        # After a 'running' timeout no event is held: stepping would
+        # continue nothing and wait on a running target.
+        if self.pending is None and not self.exited:
+            raise DebuggerError(
+                "Target is running; call debug_continue (optionally "
+                "break_in=true) or debug_interrupt first"
+            )
 
     def _run_until_stop(
-        self, mode: str, timeout_s: float | None = None
+        self, mode: str, timeout_s: float | None = None, break_in: bool = True
     ) -> dict[str, Any]:
         # _run_active lets detach/terminate notice a blocked run loop
         # (which holds the engine lock) and break into the target first.
         self._run_active = True
         try:
-            return self._run_until_stop_inner(mode, timeout_s)
+            return self._run_until_stop_inner(mode, timeout_s, break_in)
         finally:
             self._run_active = False
 
     def _run_until_stop_inner(
-        self, mode: str, timeout_s: float | None = None
+        self, mode: str, timeout_s: float | None = None, break_in: bool = True
     ) -> dict[str, Any]:
         # --- resume phase ---------------------------------------------------
         if self.pending is not None:
+            # A consumed temp breakpoint (step_over/step_out target) leaves
+            # report_on_ss set for its pass-over; only an explicit step_into
+            # may report that single-step, otherwise a plain continue stops
+            # one instruction later with a bogus step_into.
+            if mode != "step_into" and self.current_tid in self._bp_step:
+                self._bp_step[self.current_tid]["report_on_ss"] = False
             if mode == "continue":
                 if (
                     self.last_stop is not None
@@ -3256,6 +3539,20 @@ class Win32Debugger:
             # return instead of waiting forever. No event is in hand at
             # this point (every processed event was continued), so the
             # session stays consistent and pending remains None.
+            if (
+                deadline is not None and not break_in and mode == "continue"
+                and self.pending is None and now >= deadline
+            ):
+                # No break-in: DebugBreakProcess into a busy target is
+                # intrusive (and kills 32-bit targets under Wine). Nothing
+                # is held, so the session stays consistent.
+                return {
+                    "reason": "running",
+                    "waited_seconds": round(now - started_at, 1),
+                    "hint": "still running; call debug_continue again to keep "
+                            "waiting, or debug_continue(break_in=true) / "
+                            "debug_interrupt to break in",
+                }
             if deadline is not None and not broke_for_timeout and now >= deadline:
                 broke_for_timeout = True
                 self._interrupt_requested = True
@@ -3704,6 +4001,52 @@ def _json(payload: Any) -> str:
     return json.dumps(payload, indent=1, default=str)
 
 
+# Upper bound for one debug_read_memory call: the dump is returned inline
+# to the client, and an unbounded size could exhaust server memory.
+_MAX_READ_SIZE = 64 * 1024
+
+
+def _readonly() -> bool:
+    return os.environ.get("DELPHI_MCP_READONLY", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+
+
+def _check_writable(what: str) -> None:
+    """Refuse state-changing tools when DELPHI_MCP_READONLY is set, so an
+    agent can be limited to inspection (memory, registers, code exec)."""
+    if _readonly():
+        raise DebuggerError(
+            f"{what} is disabled: DELPHI_MCP_READONLY=1 (read-only session)"
+        )
+
+
+_WRITE_ACTIONS = ("set_register", "write_memory")
+
+
+def _default_continue_timeout() -> float:
+    # Finite default so a forgotten breakpoint never blocks the client
+    # forever; DELPHI_CONTINUE_TIMEOUT overrides it (seconds).
+    try:
+        return max(0.1, float(os.environ.get("DELPHI_CONTINUE_TIMEOUT", "30")))
+    except ValueError:
+        return 30.0
+
+
+def _addr_arg(value: Any) -> int | None:
+    """Address argument of an MCP tool: int or a string like '0x41BF00'.
+
+    Tool results print addresses as hex strings, so clients pass them back
+    verbatim; an int-only parameter rejected them in schema validation.
+    """
+    if value is None or isinstance(value, int):
+        return value
+    try:
+        return int(str(value).strip(), 0)
+    except ValueError:
+        raise DebuggerError(f"Bad address {value!r} (expected int or '0x...')")
+
+
 def register_debug_tools(mcp: Any, server: Any) -> None:
     """Register debug_* tools on the FastMCP server.
 
@@ -3782,12 +4125,20 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
         return _json(await asyncio.to_thread(engine().terminate))
 
     @mcp.tool()
-    async def debug_continue(timeout_seconds: float | None = None) -> str:
+    async def debug_continue(
+        timeout_seconds: float | None = None, break_in: bool = False
+    ) -> str:
         """Run the target until the next stop (breakpoint, exception,
-        exit) or timeout. Optional timeout breaks into the process."""
+        exit) or timeout (default 30 s, env DELPHI_CONTINUE_TIMEOUT).
+        On timeout returns reason 'running' and leaves the target running;
+        break_in=true breaks into it instead."""
+        timeout = (
+            float(timeout_seconds) if timeout_seconds is not None
+            else _default_continue_timeout()
+        )
         try:
             result = await asyncio.to_thread(
-                engine().continue_run, "continue", timeout_seconds
+                engine().continue_run, "continue", timeout, bool(break_in)
             )
         except DebuggerError as exc:
             return _json({"error": str(exc)})
@@ -3803,11 +4154,16 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
             return _json({"error": str(exc)})
 
     @mcp.tool()
-    async def debug_step_line() -> str:
-        """Step until the source line changes (IDE-style F8), using
-        map line info. Stops early on breakpoints/exceptions."""
+    async def debug_step_line(into: bool = False) -> str:
+        """Step until the source line changes, using map line info.
+        Default is IDE F8 (steps over all calls); into=true is F7-like
+        (enters procedures with line info). Stops early on
+        breakpoints/exceptions. debug_step_into is the single-instruction
+        step."""
         try:
-            result = await asyncio.to_thread(engine().step_line)
+            result = await asyncio.to_thread(
+                engine().step_line, 20000, 60.0, bool(into)
+            )
         except DebuggerError as exc:
             return _json({"error": str(exc)})
         return _json(result)
@@ -3842,7 +4198,7 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
 
     @mcp.tool()
     async def debug_set_breakpoint(
-        address: int | None = None,
+        address: int | str | None = None,
         symbol: str | None = None,
         file: str | None = None,
         line: int | None = None,
@@ -3863,9 +4219,13 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
         hits (read them back via debug_status events_tail).
         """
         try:
+            if actions and any(
+                k in dict(a) for a in actions for k in _WRITE_ACTIONS
+            ):
+                _check_writable("breakpoint write actions")
             result = await asyncio.to_thread(
                 engine().set_breakpoint,
-                address, symbol, file, line, kind, size, condition, stop,
+                _addr_arg(address), symbol, file, line, kind, size, condition, stop,
                 [dict(a) for a in actions] if actions else None,
             )
         except DebuggerError as exc:
@@ -3939,8 +4299,10 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
 
     @mcp.tool()
     async def debug_set_register(name: str, value: int) -> str:
-        """Set one register on the current stopped thread."""
+        """Set one register on the current stopped thread.
+        Disabled when DELPHI_MCP_READONLY=1."""
         try:
+            _check_writable("debug_set_register")
             return _json(
                 await asyncio.to_thread(engine().set_register, name, int(value))
             )
@@ -3949,7 +4311,7 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
 
     @mcp.tool()
     async def debug_read_memory(
-        address: int | None = None,
+        address: int | str | None = None,
         symbol: str | None = None,
         offset: int = 0,
         size: int = 64,
@@ -3960,10 +4322,12 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
 
         def _read() -> dict[str, Any]:
             eng._require_session()
-            addr = int(address) if address is not None else eng.resolve_symbol(symbol or "")
+            addr = _addr_arg(address) if address is not None else eng.resolve_symbol(symbol or "")
             if addr is None:
                 raise DebuggerError("address/symbol did not resolve")
             addr += int(offset)
+            if not 0 < int(size) <= _MAX_READ_SIZE:
+                raise DebuggerError(f"size must be 1..{_MAX_READ_SIZE}")
             chunks = eng.read_memory_partial(addr, int(size))
             lines: list[str] = []
             covered: dict[int, int] = {}
@@ -3994,17 +4358,19 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
 
     @mcp.tool()
     async def debug_write_memory(
-        address: int | None = None,
+        address: int | str | None = None,
         symbol: str | None = None,
         offset: int = 0,
         data_hex: str = "",
     ) -> str:
-        """Write hex bytes (e.g. 'DEADBEEF') to target memory."""
+        """Write hex bytes (e.g. 'DEADBEEF') to target memory.
+        Disabled when DELPHI_MCP_READONLY=1."""
         eng = engine()
 
         def _write() -> dict[str, Any]:
+            _check_writable("debug_write_memory")
             eng._require_session()
-            addr = int(address) if address is not None else eng.resolve_symbol(symbol or "")
+            addr = _addr_arg(address) if address is not None else eng.resolve_symbol(symbol or "")
             if addr is None:
                 raise DebuggerError("address/symbol did not resolve")
             addr += int(offset)
@@ -4122,7 +4488,7 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
 
     @mcp.tool()
     async def debug_call(
-        address: int | None = None,
+        address: int | str | None = None,
         symbol: str | None = None,
         args: list | None = None,
         timeout_seconds: float = 30.0,
@@ -4130,10 +4496,12 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
         """Call a function in the stopped debuggee (no UI input needed):
         args are ints or {"string": "..."} (allocated UnicodeString,
         freed on return). The original context is restored afterwards
-        unless a breakpoint/exception interrupts the call."""
+        unless a breakpoint/exception interrupts the call.
+        Disabled when DELPHI_MCP_READONLY=1."""
         try:
+            _check_writable("debug_call")
             result = await asyncio.to_thread(
-                engine().call_function, address, symbol, args or [],
+                engine().call_function, _addr_arg(address), symbol, args or [],
                 float(timeout_seconds),
             )
         except DebuggerError as exc:
@@ -4167,7 +4535,7 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
 
     @mcp.tool()
     async def debug_disassemble(
-        address: int | None = None,
+        address: int | str | None = None,
         symbol: str | None = None,
         count: int = 10,
     ) -> str:
@@ -4176,7 +4544,7 @@ def register_debug_tools(mcp: Any, server: Any) -> None:
         try:
             return _json(
                 await asyncio.to_thread(
-                    engine().disassemble, address, symbol, int(count), None
+                    engine().disassemble, _addr_arg(address), symbol, int(count), None
                 )
             )
         except DebuggerError as exc:

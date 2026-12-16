@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from delphi_mcp_server.debugger import Breakpoint, Win32Debugger
+from delphi_mcp_server.debugger import Breakpoint, DebuggerError, Win32Debugger
 from test_server import STUDIO, requires_studio  # noqa: F401  (shared fixture helpers)
 
 # Pure-System busy loop (no Windows unit needed for a direct dcc32 build).
@@ -229,3 +229,161 @@ def test_no_session_errors(tmp_path):
     with pytest.raises(Exception):
         engine.registers()
     assert os.pathsep  # keep os import used across platforms
+
+
+STEP_DPR = """program StepApp;
+
+{$APPTYPE CONSOLE}
+
+var
+  S: string;
+  N: Integer;
+
+begin
+  N := 12345;
+  Str(N, S);
+  N := Length(S);
+  if N = 5 then N := 0;
+end.
+"""
+
+
+@requires_studio
+def test_step_line_runs_over_rtl_call(tmp_path):
+    # Str() calls into System without line info: step_line must run it to
+    # the return address instead of single-stepping thousands of RTL
+    # instructions.
+    src = tmp_path / "StepApp.dpr"
+    src.write_text(STEP_DPR)
+    dcc = STUDIO / "bin" / "dcc32.exe"  # type: ignore[union-attr]
+    subprocess.run(
+        [str(dcc), "-GD", "-M", "-$O-", str(src)],
+        cwd=tmp_path, check=True, capture_output=True, text=True, timeout=120,
+    )
+    engine = make_engine(tmp_path)
+    try:
+        engine.launch(exe_path=str(tmp_path / "StepApp.exe"))
+        engine.set_breakpoint(file="StepApp.dpr", line=11)
+        stop = engine.continue_run("continue", timeout_s=15.0)
+        assert stop.get("line") == 11, stop
+        t0 = time.monotonic()
+        stop2 = engine.step_line(timeout_s=30.0)
+        assert stop2["reason"] == "step_into", stop2
+        assert stop2.get("line") == 12, stop2
+        assert time.monotonic() - t0 < 10.0
+        assert engine.read_memory_bytes(int(stop2["address"], 16), 1)[0] != 0xCC
+    finally:
+        engine.terminate()
+
+
+PROC_DPR = """program StepProc;
+
+{$APPTYPE CONSOLE}
+
+var
+  N: Integer;
+
+procedure Bump;
+begin
+  N := N + 1;
+end;
+
+begin
+  N := 0;
+  Bump;
+  Bump;
+  if N = 2 then N := 0;
+end.
+"""
+
+
+def _build(tmp_path: Path, name: str, source: str) -> Path:
+    src = tmp_path / f"{name}.dpr"
+    src.write_text(source)
+    dcc = STUDIO / "bin" / "dcc32.exe"  # type: ignore[union-attr]
+    subprocess.run(
+        [str(dcc), "-GD", "-M", "-$O-", str(src)],
+        cwd=tmp_path, check=True, capture_output=True, text=True, timeout=120,
+    )
+    return tmp_path / f"{name}.exe"
+
+
+@requires_studio
+def test_step_line_f8_and_into(tmp_path):
+    exe = _build(tmp_path, "StepProc", PROC_DPR)
+    engine = make_engine(tmp_path)
+    try:
+        engine.launch(exe_path=str(exe))
+        engine.set_breakpoint(file="StepProc.dpr", line=15)
+        assert engine.continue_run("continue", 15.0).get("line") == 15
+        # Default F8 runs the project procedure Bump as a whole.
+        stop = engine.step_line()
+        assert stop["reason"] == "step_into" and stop.get("line") == 16, stop
+        # into=True enters it (F7-like).
+        stop = engine.step_line(into=True)
+        assert stop.get("line") in (9, 10), stop
+        assert "Bump" in (stop.get("symbol") or ""), stop
+    finally:
+        engine.terminate()
+
+
+@requires_studio
+def test_continue_timeout_without_break_in(tmp_path):
+    exe = build_loop_app(tmp_path)
+    engine = make_engine(tmp_path)
+    try:
+        engine.launch(exe_path=str(exe))
+        stop = engine.continue_run("continue", 1.0, break_in=False)
+        assert stop["reason"] == "running", stop
+        assert engine.status()["state"] == "running"
+        with pytest.raises(DebuggerError, match="running"):
+            engine.step_line()
+    finally:
+        engine.terminate()
+
+
+@requires_studio
+def test_terminate_releases_exe(tmp_path):
+    exe = build_loop_app(tmp_path)
+    engine = make_engine(tmp_path)
+    engine.launch(exe_path=str(exe))
+    engine.set_breakpoint(file="LoopApp.dpr", line=LOOP_LINE_INCREMENT)
+    assert engine.continue_run("continue", 15.0)["reason"] == "breakpoint"
+    res = engine.terminate()
+    assert res.get("terminated") is True, res
+    assert engine.status()["state"] == "no_session"
+    # A drained, really dead process no longer locks its image.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            exe.unlink()
+            break
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.2)
+
+
+@requires_studio
+def test_detach_after_step_keeps_target_alive(tmp_path):
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    exe = build_loop_app(tmp_path)
+    engine = make_engine(tmp_path)
+    pid = engine.launch(exe_path=str(exe))["pid"]
+    engine.set_breakpoint(file="LoopApp.dpr", line=LOOP_LINE_INCREMENT)
+    assert engine.continue_run("continue", 15.0)["reason"] == "breakpoint"
+    engine.continue_run("step_into", 15.0)  # leaves TF armed
+    assert engine.detach().get("detached") is True
+    time.sleep(1.5)
+    h = k32.OpenProcess(0x0400 | 0x0001, False, pid)
+    assert h, "process vanished after detach"
+    try:
+        code = ctypes.c_ulong()
+        k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))
+        # A stray TF would have killed it with EXCEPTION_SINGLE_STEP.
+        assert code.value == 259, code.value  # STILL_ACTIVE
+    finally:
+        k32.TerminateProcess(ctypes.c_void_p(h), 0)
+        k32.CloseHandle(ctypes.c_void_p(h))

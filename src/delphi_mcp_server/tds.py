@@ -83,6 +83,12 @@ def _demangle(name: str) -> str:
     return ".".join(parts)
 
 
+
+# Byte signatures of member records (see TdsFile._parse_types): the
+# F2 F1 pad at +6, and the record-member variant (sub 0x0204, 0x0406).
+_RE_MEMBER_PAD = re.compile(rb"\xf2\xf1")
+_RE_RECORD_MEMBER = re.compile(rb"\x04\x02\x06\x04")
+
 @dataclass
 class TdsSymbol:
     name: str
@@ -364,8 +370,9 @@ class TdsFile:
             if header is None:
                 continue
             self_idx, type_name, sub = header
-            # Methods (0x0408) keep the run contiguous but are not
-            # data fields; debug_fields listed them with garbage.
+            # Methods (0x0408) and other leaves keep the run contiguous
+            # but are not data fields; debug_fields listed them with
+            # garbage type indexes.
             members = [cand[p] for p in run if cand[p].flags == 0x0406]
             if sub == 4:
                 # Stored offsets include the VMT slot; members keep the

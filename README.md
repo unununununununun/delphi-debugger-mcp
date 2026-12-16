@@ -154,3 +154,13 @@ Layout: `src/delphi_mcp_server/` — `server.py` (MCP tools for compilation + re
 ## License
 
 MIT
+
+## Environment switches
+
+| Variable | Default | Effect |
+|---|---|---|
+| DELPHI_MCP_READONLY | unset | 1 disables state-changing debugger tools: debug_write_memory, debug_set_register, breakpoint write actions (set_register / write_memory) and debug_call. They return a clear error instead. |
+| DELPHI_CONTINUE_TIMEOUT | 30 | Default debug_continue timeout in seconds. On timeout the target keeps running (reason "running"); pass break_in=true to break into it instead. |
+| DELPHI_BUILD_TIMEOUT | 1800 | Build timeout in seconds; the build is killed and exit code 124 is returned. |
+
+debug_step_line steps over calls like IDE F8; debug_step_line(into=true) enters procedures with line info (F7). The build log defaults to <temp>/delphi-mcp/last_build.log (override with --log-file).

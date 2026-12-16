@@ -135,6 +135,54 @@ def upsert_entry(text: str, key: str, entry_obj: dict) -> str:
     return text[:close_pos] + insert + text[close_pos:]
 
 
+def _strict_json(text: str):
+    """mcp.json as a dict when it is strict JSON, else None (comments,
+    trailing commas or other JSONC that json cannot round-trip)."""
+    if text.strip() == "":
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    servers = data.get("mcpServers", {})
+    return data if isinstance(servers, dict) else None
+
+
+def _dump_json(data: dict) -> str:
+    # ensure_ascii=False + latin1 I/O keeps non-ASCII bytes unchanged.
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+_JSONC_WARNING = ("WARNING: mcp.json is not strict JSON (comments or trailing "
+                  "commas?); editing it as text, a .bak backup is kept")
+
+
+def upsert_config(text: str, key: str, entry_obj: dict) -> str:
+    """Insert/replace the server entry. Strict JSON is edited through the
+    json module (the text scanner can be fooled by braces in strings);
+    JSONC falls back to the comment-preserving text edit."""
+    data = _strict_json(text)
+    if data is None:
+        log(_JSONC_WARNING)
+        return upsert_entry(text, key, entry_obj)
+    data.setdefault("mcpServers", {})[key] = entry_obj
+    return _dump_json(data)
+
+
+def remove_config(text: str, key: str) -> str:
+    data = _strict_json(text)
+    if data is None:
+        log(_JSONC_WARNING)
+        return remove_entry(text, key)
+    servers = data.get("mcpServers", {})
+    if key not in servers:
+        return text
+    del servers[key]
+    return _dump_json(data)
+
+
 def config_path() -> Path:
     override = os.environ.get("CURSOR_MCP_JSON")
     if override:
@@ -201,7 +249,7 @@ def kill_servers() -> None:
         log("stopped running delphi-debugger server process(es)")
 
 
-def do_install() -> int:
+def do_install(editable: bool = False) -> int:
     if sys.version_info < (3, 10):
         log("ERROR: Python 3.10+ is required "
             f"(found {sys.version_info.major}.{sys.version_info.minor})")
@@ -216,7 +264,10 @@ def do_install() -> int:
         log(f"reusing existing venv: {VENV}")
     vpy = venv_python()
     run([str(vpy), "-m", "pip", "install", "--upgrade", "pip"])
-    r = run([str(vpy), "-m", "pip", "install", "."], cwd=ROOT)
+    # --editable keeps the venv pointing at this checkout, so source edits
+    # take effect after an MCP reload without reinstalling.
+    pip_target = ["-e", "."] if editable else ["."]
+    r = run([str(vpy), "-m", "pip", "install", *pip_target], cwd=ROOT)
     if r.returncode != 0:
         log("ERROR: pip install failed")
         return r.returncode
@@ -235,7 +286,7 @@ def do_install() -> int:
     }
     cfg = config_path()
     text = read_config(cfg)
-    new_text = upsert_entry(text, SERVER_KEY, entry)
+    new_text = upsert_config(text, SERVER_KEY, entry)
     write_config(cfg, new_text)
     log("")
     log(f"Installed '{SERVER_KEY}' into {cfg}")
@@ -249,7 +300,7 @@ def do_uninstall() -> int:
     cfg = config_path()
     if cfg.exists():
         text = read_config(cfg)
-        new_text = remove_entry(text, SERVER_KEY)
+        new_text = remove_config(text, SERVER_KEY)
         if new_text != text:
             write_config(cfg, new_text)
             log(f"removed '{SERVER_KEY}' from {cfg}")
@@ -267,9 +318,11 @@ def do_uninstall() -> int:
 
 
 def main(argv: list[str]) -> int:
-    mode = argv[1] if len(argv) > 1 else "install"
+    args = [a for a in argv[1:] if a not in ("-e", "--editable")]
+    editable = len(args) != len(argv) - 1
+    mode = args[0] if args else "install"
     if mode == "install":
-        return do_install()
+        return do_install(editable)
     if mode == "uninstall":
         return do_uninstall()
     log(__doc__)
