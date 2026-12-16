@@ -384,6 +384,16 @@ class TdsFile:
                     _clean_global_name(self.name(nm)),
                     "global", mod, seg, addr, 0, typ, idx))
                 p += 24
+            elif kind == 0x2E and sub == 0x0204 and p + 48 <= end:  # extended procedure record (48 bytes)
+                addr, seg, typ, nm = struct.unpack_from("<IIII", data, p + 28)
+                if addr == 0 or not (1 <= seg <= 32) or not (1 <= nm <= len(self.names)):
+                    # Not a genuine extended record: treat as a plain
+                    # 24-byte scope record and move on.
+                    p += 24
+                else:
+                    out.append(TdsSymbol(
+                        self.name(nm), "proc", mod, seg, addr, 0, typ, idx))
+                    p += 48
             elif kind in (0x2E, 0x3E, 0x60, 0x0D, 0x40) and p + 24 <= end:  # procedure
                 addr, seg, typ, nm, _z = struct.unpack_from("<IIIII", data, p + 4)
                 out.append(TdsSymbol(
@@ -423,9 +433,10 @@ class TdsFile:
                 ln = data[p + 52]
                 inline = data[p + 53:p + 53 + ln].decode("latin1")
                 valid = bool(inline) and all(32 <= ord(c) < 127 for c in inline)
-                out.append(TdsSymbol(
-                    inline if valid else self.name(nm),
-                    "proc", mod, seg, addr, 0, typ, idx))
+                if addr != 0:  # addr==0: unit-init block, not a proc
+                    out.append(TdsSymbol(
+                        inline if valid else self.name(nm),
+                        "proc", mod, seg, addr, 0, typ, idx))
                 p += 53 + ln if valid else 52
             else:
                 p = self._resync(data, p + 2, end)

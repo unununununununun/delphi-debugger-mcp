@@ -517,6 +517,7 @@ class DelphiMap:
         m = cls()
         section: str | None = None
         current_file: str | None = None
+        lines_seen = False
         for line in text.splitlines():
             stripped = line.strip()
             if stripped.startswith("Start") and "Length" in stripped:
@@ -536,6 +537,7 @@ class DelphiMap:
             if hdr:
                 section = "lines"
                 current_file = Path(hdr.group(1)).name.lower()
+                lines_seen = False
                 continue
             if stripped.startswith("Bound resource files"):
                 section = None
@@ -565,13 +567,14 @@ class DelphiMap:
                 if not stripped:
                     # Real maps have a blank line right after the header;
                     # the section ends only once entries were collected.
-                    if current_file and m.lines_by_file.get(current_file):
+                    if current_file and lines_seen:
                         section = None
                         current_file = None
                     continue
                 if current_file is None:
                     continue
                 for lm in _LINEPAIR_RE.finditer(line):
+                    lines_seen = True
                     lno = int(lm.group(1))
                     seg = int(lm.group(2))
                     off = int(lm.group(3), 16)

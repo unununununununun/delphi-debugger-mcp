@@ -170,6 +170,50 @@ def test_record_type_offsets(tds):
     assert members["ZZRecPtr"].offset == 4
 
 
+def test_procs_sane(tds):
+    # Extended (48-byte) proc records must yield real identities,
+    # never addr=0 garbage proc symbols.
+    procs = [s for s in tds.symbols if s.kind == "proc"]
+    assert procs
+    assert all(s.offset > 0 and 1 <= s.seg <= 32 for s in procs)
+
+
+def test_map_lines_seen(tmp_path):
+    # A file appearing in two line groups: blank line right after the
+    # second header must not end the section (regression: entries
+    # were dropped because the dict already had entries from group 1).
+    from delphi_mcp_server.debugger import DelphiMap
+
+    text = (
+        " Start         Length     Name                   Class\n"
+        " 0001:00401000 00001000H .text                   CODE\n"
+        "\n"
+        "  Address             Publics by Name\n"
+        "\n"
+        " 0001:00001000       Unit1.Func\n"
+        "\n"
+        "Line numbers for X(Unit1.pas) segment 1\n"
+        "\n"
+        "   10  0001:00001000\n"
+        "   11  0001:00001010\n"
+        "\n"
+        "Line numbers for X(Other.pas) segment 1\n"
+        "\n"
+        "   20  0001:00002000\n"
+        "\n"
+        "Line numbers for X(Unit1.pas) segment 1\n"
+        "\n"
+        "   30  0001:00003000\n"
+    )
+    mp = tmp_path / "mini.map"
+    mp.write_text(text, encoding="utf-8")
+    parsed = DelphiMap.parse(mp)
+    unit1_lines = [ln for ln, _seg, _off in parsed.lines_by_file["unit1.pas"]]
+    other_lines = [ln for ln, _seg, _off in parsed.lines_by_file["other.pas"]]
+    assert unit1_lines == [10, 11, 30]
+    assert other_lines == [20]
+
+
 def test_proc_at(tds):
     for stream in tds.streams:
         for sym in stream:

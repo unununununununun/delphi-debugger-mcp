@@ -108,7 +108,7 @@ Configuration via environment (or `--project-dir` / `--delphi-bin-path` CLI flag
 
 **Execution control**
 
-- `debug_continue`, `debug_interrupt`, `debug_step_into`, `debug_step_line`, `debug_step_over`, `debug_step_out`, `debug_call` (advanced: invoke a function in the stopped process without UI input; executes real code with side effects — see Autonomous runtime inspection)
+- `debug_continue`, `debug_interrupt`, `debug_step_into`, `debug_step_line`, `debug_step_over`, `debug_step_out`, `debug_call` (invoke a function in the stopped process without UI input)
 
 **Breakpoints**
 
@@ -129,24 +129,10 @@ Configuration via environment (or `--project-dir` / `--delphi-bin-path` CLI flag
 
 1. `debug_launch` — the application starts and stops at its entry point
 2. `debug_set_breakpoint` with `{"file": "frmProjects.pas", "line": 1127}`
-3. `debug_continue` — drive the scenario: either call the handler directly with `debug_call` once stopped at a breakpoint, or let the user click through the UI; the breakpoint hits inside the event handler
+3. `debug_continue` — the user clicks through the UI; the breakpoint hits inside the event handler
 4. `debug_variables` / `debug_fields` / `debug_eval {"expression": "Self.qryProjects"}` — inspect the live state
 5. `debug_step_line` a few times to walk the handler line by line
 6. `debug_detach` — the application keeps running, untouched
-
-## Autonomous runtime inspection
-
-The engine is not tied to a launch-and-click workflow. An agent can work with an **already running binary** end to end, without the IDE and without human input:
-
-- `debug_attach` to a live process, or `debug_launch` and stop it before user code
-- Explore what is inside: `debug_find_procs` locates functions by name in TDS/map symbols, `debug_globals` and `debug_read_memory` inspect data, modules and threads enumerate the loaded image
-- Set observation points — software breakpoints by line/symbol/address, conditional breakpoints, and hardware watchpoints on memory reads/writes (`hw_write`/`hw_read`)
-- Analyze internal state at any stop: variables and fields by name, strings as text, registers, full call stack with source lines, disassembly around the instruction pointer
-- Drive scenarios programmatically where the target allows it (see `debug_call` below), step through the code the program actually executes, and detach leaving the process running
-
-In other words: the agent treats the running application as an explorable system — symbols, memory and execution — rather than as a black box driven only through its UI.
-
-> Note on `debug_call`: invoking a function executes real code in the target — arguments, object lifetimes and side effects are the caller's responsibility. It returns the register result and restores the stopped context when the call returns cleanly, but it is not a sandbox and arbitrary calls are not guaranteed safe. Treat it as an advanced tool: prefer breakpoints and inspection for unfamiliar code paths, and call functions whose contract you understand.
 
 ## Limitations
 
@@ -154,15 +140,7 @@ In other words: the agent treats the running application as an explorable system
 - Variable/field names require the `.tds` file next to the executable; register variables are read on Win32 targets (CV register codes).
 - Object fields are resolved through TDS type information; published RTTI properties are not evaluated.
 - Values of string variables are decoded in the inspection tools; `debug_eval` always returns integers (read the pointer, then dereference).
-- One debug session at a time per server process.
-- Record field offsets are computed from member type sizes with natural alignment; packed records with unusual layouts may be misread.
 - Windows only.
-
-## Roadmap
-
-- **Runtime invocation (in progress)** — `debug_call` already invokes functions inside the stopped process. Next: richer argument/return marshalling (records and classes passed by value/reference, string and array parameters), calls on background threads, and safer argument lifetimes.
-- **Automatic test generation** — the agent builds verification scenarios from the code and observed runtime behavior: find entry points, call them with generated inputs, assert on return values and side effects, and turn successful probes into repeatable tests.
-- **Runtime feedback loop** — execution results (stop reasons, variable values, exceptions, call outcomes) flow back to the agent in structured form so it can plan the next step without human mediation, including event-stream notifications for breakpoint hits and exceptions.
 
 ## Development
 
