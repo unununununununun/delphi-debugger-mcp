@@ -99,13 +99,14 @@ def test_parse_ignores_noise_lines():
 # ---------------------------------------------------------------------------
 
 def test_decode_utf8_and_cp1251():
+    # Cyrillic fixtures are intentional: Russian Windows ANSI (cp1251) output.
     assert decode_output("plain ascii".encode("utf-8")) == "plain ascii"
     assert decode_output("Привет".encode("cp1251")) == "Привет"
     assert decode_output(b"").strip() == ""
 
 
 def test_decode_cp866_and_bom():
-    # Console tools may print in the OEM code page regardless of locale.
+    # Cyrillic fixtures are intentional: OEM console code page (cp866).
     assert decode_output("Ошибка компиляции".encode("cp866")) == "Ошибка компиляции"
     assert decode_output(b"\xef\xbb\xbfok") == "ok"
 
