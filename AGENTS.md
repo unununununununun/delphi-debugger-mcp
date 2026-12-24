@@ -1,87 +1,87 @@
-# delphi-debugger — инструкции для ИИ-агентов
+# delphi-debugger — instructions for AI agents
 
-MCP-сервер для Delphi (RAD Studio): компиляция проектов и **встроенный отладчик**
-на Win32 Debug API. Работает из любого MCP-клиента (Cursor, Claude Code и т.д.) —
-IDE-плагин и запущенная IDE не нужны.
+MCP server for Delphi (RAD Studio): project compilation and a **built-in debugger**
+on the Win32 Debug API. Works from any MCP client (Cursor, Claude Code, etc.) —
+no IDE plugin and no running IDE required.
 
-## Когда использовать
+## When to use
 
-- «Поставь брейк / посмотри, что с переменной / почему падает» в Delphi-приложении
-- Воспроизведение сценария без кликов по UI (`debug_call`)
-- Пошаговая отладка с осмотром состояния на каждом останове
+- "Set a breakpoint / inspect a variable / why is it crashing" in a Delphi app
+- Reproducing a scenario without clicking through the UI (`debug_call`)
+- Step-by-step debugging with state inspection at every stop
 
-## Требования к целевому проекту
+## Target project requirements
 
-- Детальная карта `.map` рядом с exe: для `.dproj` — `DCC_MapFile=3`
-  (тул `compile` передаёт сам), для `.dpr` — `dcc32 -GD -M`
-- Для имён переменных нужен `.tds` рядом с exe: `dcc32 -VT` или
-  `DCC_DebugInfoInTds=true`. Без него работают только регистры/память/адреса
-- `DELPHI_PROJECT_DIR` по умолчанию — папка проекта из конфига сервера
+- A detailed `.map` next to the exe: for `.dproj` — `DCC_MapFile=3`
+  (the `compile` tool passes this itself), for `.dpr` — `dcc32 -GD -M`
+- Variable names need a `.tds` next to the exe: `dcc32 -VT` or
+  `DCC_DebugInfoInTds=true`. Without it, only registers/memory/addresses work
+- `DELPHI_PROJECT_DIR` defaults to the project folder from the server config
 
-## Золотые правила
+## Golden rules
 
-1. Одна активная сессия на процесс сервера. Не запускай две отладки параллельно.
-2. Процесс **заморожен**, пока стоит на брейке. Не оставляй его так надолго:
-   либо `debug_continue`, либо `debug_detach` (приложение продолжит работу).
-3. Осмотр/шаги/вызовы требуют остановленного потока (после хита брейка).
-4. После работы — всегда `debug_detach` (или `debug_terminate`, если процесс не нужен).
+1. One active session per server process. Do not run two debug sessions in parallel.
+2. The process is **frozen** while stopped on a breakpoint. Do not leave it that way for long:
+   either `debug_continue`, or `debug_detach` (the application will keep running).
+3. Inspection/stepping/calls require a stopped thread (after a breakpoint hit).
+4. When finished — always `debug_detach` (or `debug_terminate` if the process is no longer needed).
 
-## Рецепты (последовательности тулов)
+## Recipes (tool sequences)
 
-### 1. Брейк по строке и осмотр
+### 1. Break on a line and inspect
 
 ```
-debug_launch(exe_path="...\\App.exe")            # стоп на entry point
+debug_launch(exe_path="...\\App.exe")            # stop at entry point
 debug_set_breakpoint(file="Unit1.pas", line=42)
-debug_continue(timeout_seconds=120)              # ждём хит (пользователь кликает)
+debug_continue(timeout_seconds=120)              # wait for hit (user clicks)
 debug_status / debug_variables / debug_fields(base="Self")
 debug_eval(expression="Self.SomeField")
 debug_stack(max_frames=25)
 debug_detach()
 ```
 
-### 2. Пошагово
+### 2. Stepping
 
 ```
-debug_step_line()        # до смены строки исходника (как F8)
-debug_step_into()        # одна инструкция
-debug_step_over()        # оператор целиком (CALL проходит насквозь)
-debug_step_out()         # выход из текущей подпрограммы
+debug_step_line()        # until the source line changes (like F8)
+debug_step_into()        # one instruction
+debug_step_over()        # whole statement (CALL is skipped through)
+debug_step_out()         # leave the current subroutine
 ```
 
-### 3. Условный брейк с действиями (без остановки процесса)
+### 3. Conditional breakpoint with actions (without stopping the process)
 
 ```
 debug_set_breakpoint(file="U.pas", line=10, condition="Total == 1000000",
                      actions=[{"log": "Total"}], stop=false)
 debug_continue(...)
-debug_status   # события хитов — в events_tail
+debug_status   # hit events appear in events_tail
 ```
 
-### 4. Воспроизведение без UI: вызов функции напрямую
+### 4. Reproduce without UI: call a function directly
 
 ```
-debug_find_procs(pattern="lbEditClick")          # адреса процедур по имени
-debug_call(symbol="Sum3", args=[10, 20, 12])     # результат в result (RAX/EAX)
-debug_call(symbol="...", args=[{"string": "abc"}])  # строковый аргумент
+debug_find_procs(pattern="lbEditClick")          # procedure addresses by name
+debug_call(symbol="Sum3", args=[10, 20, 12])     # result in result (RAX/EAX)
+debug_call(symbol="...", args=[{"string": "abc"}])  # string argument
 ```
 
-После вызова контекст восстанавливается: отладка продолжается с того же места.
-Если внутри вызова сработает брейкпoint или исключение — `debug_call` вернёт
-`outcome: "breakpoint"|"exception"` и **не** восстановит контекст (поток будет
-стоять внутри вызванной функции — можно осматривать дальше).
+After the call, context is restored: debugging continues from the same place.
+If a breakpoint or exception fires inside the call — `debug_call` returns
+`outcome: "breakpoint"|"exception"` and does **not** restore context (the thread will
+be stopped inside the called function — you can keep inspecting).
 
-### 5. Поймать падение
+### 5. Catch a crash
 
 ```
 debug_launch / debug_attach(pid)
 debug_continue(timeout_seconds=...)
-# при необработанном исключении: reason="exception", code+address в останове
-debug_stack()       # кто вызвал упавший код
-debug_variables()   # состояние в месте падения
+# on an unhandled exception: reason="exception", code+address in the stop info
+debug_stack()       # who called the crashing code
+debug_variables()   # state at the crash site
 ```
 
-### 6. Аттач к уже запущенному приложению
+### 6. Attach to an already running application
 
 ```
 debug_attach(pid=1234)
@@ -89,29 +89,29 @@ debug_set_breakpoint(...)
 debug_continue(...)
 ```
 
-## Что умеют выражения (debug_eval)
+## What expressions support (debug_eval)
 
-- Регистры: `eax`, `rip`, `dr0`…
-- Переменные по именам (нужен `.tds`): локалы текущей процедуры → глобалы,
-  регистровые переменные читаются из своих регистров (только Win32)
-- Поля объектов и рекордов: `Self.qryProjects`, `Rec.Field1`
-- Символы карты (адреса): `Unit.Func`, `&Unit.Func`
-- Память: `byte[addr]`, `word[addr]`, `dword[addr]`, `qword[addr]`, `ptr[addr]`
-- Арифметика, сравнения, логика, скобки
+- Registers: `eax`, `rip`, `dr0`…
+- Variables by name (needs `.tds`): locals of the current procedure → globals;
+  register variables are read from their registers (Win32 only)
+- Object and record fields: `Self.qryProjects`, `Rec.Field1`
+- Map symbols (addresses): `Unit.Func`, `&Unit.Func`
+- Memory: `byte[addr]`, `word[addr]`, `dword[addr]`, `qword[addr]`, `ptr[addr]`
+- Arithmetic, comparisons, logic, parentheses
 
-Строки в `debug_variables` / `debug_globals` / `debug_fields` отдаются **текстом**;
-в eval строки — указатели (int), текст — через deref/утилиты ниже по цепочке полей.
+Strings in `debug_variables` / `debug_globals` / `debug_fields` are returned as **text**;
+in eval, strings are pointers (int) — get text via deref/utilities further down the field chain.
 
-## Грабли
+## Pitfalls
 
-- `No .tds loaded` — проверь `debug_status`: поле `tds` должно быть не null.
-  Нет файла → собери с `-VT` / `DCC_DebugInfoInTds=true`.
-- `No code mapped for file(line)` — строка без кода (пустая, комментарий,
-  вырезана оптимизатором) или нет детальной карты. Проверь `debug_resolve`.
-- Брейк на входе функции: домашние слоты параметров ещё не записаны
-  (значения могут быть нулями) — ставь брейк на первую содержательную строку.
-- Win64: регистровые переменные пока не декодируются (значения null в
-  `debug_variables`); стековые, глобалы, поля и вызовы работают.
-- `debug_call` с `{"string": ...}`: буфер освобождается при возврате.
-  Если вызываемый код сохраняет указатель — значение повиснет (известное ограничение).
-- Стек Win64 без frame pointers — эвристика (флаг `heuristic` в ответе).
+- `No .tds loaded` — check `debug_status`: the `tds` field must not be null.
+  No file → rebuild with `-VT` / `DCC_DebugInfoInTds=true`.
+- `No code mapped for file(line)` — the line has no code (empty, comment,
+  stripped by the optimizer) or there is no detailed map. Check `debug_resolve`.
+- Breakpoint at a function entry: home slots for parameters are not written yet
+  (values may be zeros) — set the breakpoint on the first meaningful line.
+- Win64: register variables are not decoded yet (null values in
+  `debug_variables`); stack locals, globals, fields, and calls work.
+- `debug_call` with `{"string": ...}`: the buffer is freed on return.
+  If the callee keeps the pointer — the value dangles (known limitation).
+- Win64 stack without frame pointers — heuristic (the `heuristic` flag in the response).
